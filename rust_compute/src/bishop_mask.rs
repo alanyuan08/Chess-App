@@ -239,16 +239,24 @@ pub fn bishop_moves(
         let mut bishop_captures = bishop_attack_paths & chess_board.all_pieces[opp_index];
         while bishop_captures != 0 {
             let target = bishop_captures.trailing_zeros() as u8;
-            
-            let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-             let pv_score = 10_000 + (captured_piece_val * 10) - 300; 
 
-            moves.push(ForwardMove { 
-                start_sq: bishop, 
-                end_sq: target, 
+            let victim_val = piece_value(chess_board.mailbox_piece(target));
+            let attacker_val: i16 = 300;
+            let mvv_lva = (victim_val * 10) - attacker_val;
+
+            // Evaluate the full exchange sequence on `target` starting with `bishop`
+            let see_score = chess_board.see(bishop, target, attacker_val, victim_val);
+
+            // Good/equal captures (SEE >= 0) get +10_000; losing captures (SEE < 0) get -10_000
+            let tier_sign = ((see_score >= 0) as i16) * 2 - 1;
+            let pv_score = (tier_sign * 10_000) + mvv_lva;
+
+            moves.push(ForwardMove {
+                start_sq: bishop,
+                end_sq: target,
                 capture_sq: target,
-                move_type: MoveFlag::CAPTURE, 
-                pv_score
+                move_type: MoveFlag::CAPTURE,
+                pv_score,
             });
             bishop_captures &= bishop_captures - 1;
         }

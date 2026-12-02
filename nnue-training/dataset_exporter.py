@@ -33,7 +33,7 @@ PIECE_MAP = {
     'p': 6, 'b': 7, 'n': 8, 'r': 9, 'q': 10, 'k': 11
 }
 
-NUM_WORKERS = 5
+NUM_WORKERS = 6
 
 # --- DIRECTORY PATH AUTO-RESOLUTION ---
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in locals() else os.getcwd()
@@ -390,15 +390,15 @@ def run_parquet_cleaning_pass(
             )
 
             if cut:
-                # Subsample faint-signal positions (< 50 cp) at 20% to save space,
+                # Subsample faint-signal positions (< 50 cp) at 25% to save space,
                 # while keeping 100% of the 50+ cp surge
-                if volatility_target < 1.0 and random.random() >= 0.2:
+                if volatility_target == 0 and random.random() >= 0.25:
                     continue
 
                 active_player_target = volatility_target
             else:
                 # Hard filter for static NNUE training: reject anything in the 50+ cp volatile range
-                if volatility_target >= 1.0:
+                if volatility_target == 1:
                     continue
 
             active_indices, passive_indices = parse_fen_to_features(fen_str)

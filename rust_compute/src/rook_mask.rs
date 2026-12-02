@@ -266,15 +266,23 @@ pub fn rook_moves(
         while rook_captures != 0 {
             let target = rook_captures.trailing_zeros() as u8;
 
-            let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-            let pv_score = 10_000 + (captured_piece_val * 10) - 500; 
+            let victim_val = piece_value(chess_board.mailbox_piece(target));
+            let attacker_val: i16 = 500;
+            let mvv_lva = (victim_val * 10) - attacker_val;
 
-            moves.push(ForwardMove { 
-                start_sq: rook, 
-                end_sq: target, 
+            // Evaluate the exchange sequence starting with the rook
+            let see_score = chess_board.see(rook, target, attacker_val, victim_val);
+
+            // Good/equal captures (SEE >= 0) -> +10_000; losing captures (SEE < 0) -> -10_000
+            let tier_sign = ((see_score >= 0) as i16) * 2 - 1;
+            let pv_score = (tier_sign * 10_000) + mvv_lva;
+
+            moves.push(ForwardMove {
+                start_sq: rook,
+                end_sq: target,
                 capture_sq: target,
-                move_type: MoveFlag::CAPTURE, 
-                pv_score 
+                move_type: MoveFlag::CAPTURE,
+                pv_score,
             });
             rook_captures &= rook_captures - 1;
         }

@@ -162,16 +162,17 @@ pub fn king_moves(
         let mut king_captures = king_safe_squares & chess_board.all_pieces[opp_index];
         while king_captures != 0 {
             let target = king_captures.trailing_zeros() as u8;
-            
-            let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-            let pv_score = 10_000 + (captured_piece_val * 10) - 20_000; 
 
-            moves.push(ForwardMove { 
-                start_sq: king, 
-                end_sq: target, 
+            let victim_val = piece_value(chess_board.mailbox_piece(target));
+            // All legal king captures are safe (undefended)
+            let pv_score: i16 = 10_000 + (victim_val * 10);
+
+            moves.push(ForwardMove {
+                start_sq: king,
+                end_sq: target,
                 capture_sq: target,
-                move_type: MoveFlag::CAPTURE, 
-                pv_score
+                move_type: MoveFlag::CAPTURE,
+                pv_score,
             });
             king_captures &= king_captures - 1;
         }

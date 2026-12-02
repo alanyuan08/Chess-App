@@ -17,6 +17,17 @@ impl ForwardMove {
         move_type: MoveFlag::NULL,
         pv_score: 0,
     };
+
+    #[inline(always)]
+    pub fn is_quiet(&self) -> bool {
+        matches!(
+            self.move_type,
+            MoveFlag::MOVE
+                | MoveFlag::PAWNOPENMOVE
+                | MoveFlag::QUEENSIDECASTLE
+                | MoveFlag::KINGSIDECASTLE
+        )
+    }
 }
 
 // Custom PartialEq to exclude pv_score from equality checks
@@ -150,6 +161,8 @@ pub enum BoardPiece {
     BQUEEN = 11,
     BKING = 12,
 }
+
+pub const TIER_BONUS: [i16; 2] = [-10_000, 10_000];
 
 impl BoardPiece {
     /// Maps the BoardPiece enum to a 0..11 integer matching your Python layout.

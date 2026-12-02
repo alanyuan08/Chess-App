@@ -383,14 +383,16 @@ impl ChessBoard {
     }
 
     // Generate Pseudo-Moves - Only Validate King Safety for Castle / King Movement
-    pub fn generate_moves(&mut self, 
-        gen_moves: &mut ArrayVec::<ForwardMove, 256>, 
+    pub fn generate_moves(
+        &mut self,
+        gen_moves: &mut ArrayVec<ForwardMove, 256>,
         pv_move_hint: ForwardMove,
         tt_move: ForwardMove,
         ply_idx: i16,
         killer_move_table: &[[ForwardMove; 2]; 128],
-        only_tactical: bool, 
-    ) {        
+        butterfly_history: &[[[i16; 64]; 64]; 2],
+        only_tactical: bool,
+    ) {
         let player_index = self.player_index(self.active_player);
         let opp_index = self.player_index(self.opponent_player());
         let _opponent_attack_targets = self.compute_attack_targets(self.opponent_player());
@@ -405,27 +407,32 @@ impl ChessBoard {
         match self.active_player {
             Side::WHITE => {
                 white_pawn_moves(self, player_index, opp_index, gen_moves, only_tactical);
-            },
+            }
             Side::BLACK => {
                 black_pawn_moves(self, player_index, opp_index, gen_moves, only_tactical);
-            },
-            Side::NONE => {},
+            }
+            Side::NONE => {}
         }
-        
-        if ply_idx < 128 {
+
+        if (ply_idx as usize) < 128 {
             let has_valid_tt = (tt_move.move_type != MoveFlag::NULL) as i16;
             // PV is valid only if it's not a NULL move and not identical to the higher-priority TT move
-            let has_valid_pv = (pv_move_hint.move_type != MoveFlag::NULL && (has_valid_tt == 0 || pv_move_hint != tt_move)) as i16;
-            
+            let has_valid_pv = (pv_move_hint.move_type != MoveFlag::NULL
+                && (has_valid_tt == 0 || pv_move_hint != tt_move)) as i16;
+
             let k0 = killer_move_table[ply_idx as usize][0];
             let k1 = killer_move_table[ply_idx as usize][1];
-            
+
             // Deduplicate killer moves against both TT and PV hints
-            let is_k0_dup = (has_valid_tt != 0 && k0 == tt_move) || (has_valid_pv != 0 && k0 == pv_move_hint);
-            let is_k1_dup = (has_valid_tt != 0 && k1 == tt_move) || (has_valid_pv != 0 && k1 == pv_move_hint);
+            let is_k0_dup = (has_valid_tt != 0 && k0 == tt_move)
+                || (has_valid_pv != 0 && k0 == pv_move_hint);
+            let is_k1_dup = (has_valid_tt != 0 && k1 == tt_move)
+                || (has_valid_pv != 0 && k1 == pv_move_hint);
 
             let has_k0 = (k0.move_type != MoveFlag::NULL && !is_k0_dup) as i16;
             let has_k1 = (k1.move_type != MoveFlag::NULL && !is_k1_dup) as i16;
+
+            let side_history = &butterfly_history[player_index];
 
             for m in gen_moves.iter_mut() {
                 // 1. Evaluate matching properties using strict i16 bitwise mapping
@@ -435,11 +442,16 @@ impl ChessBoard {
                 let is_k1 = (1 - is_tt) * (1 - is_pv) * (1 - is_k0) * (has_k1 & (*m == k1) as i16);
 
                 // 2. Accumulate values over a strict linear i16 equation (TT=32000 > PV=28000 > K0=500 > K1=400)
-                let added_score = (is_tt * 32_000) + (is_pv * 28_000) + (is_k0 * 500) + (is_k1 * 400);
+                let added_score =
+                    (is_tt * 32_000) + (is_pv * 28_000) + (is_k0 * 500) + (is_k1 * 400);
 
-                // 3. Scale baseline scores safely without control flow jumps
+                // 3. Apply butterfly history [-350..=350] to unmatched quiet moves (MOVE, PAWNOPENMOVE, CASTLE)
                 let remains_unchanged = 1 - is_tt - is_pv - is_k0 - is_k1;
-                m.pv_score = (m.pv_score * remains_unchanged) + added_score;
+                let is_unmatched_quiet = remains_unchanged & (m.is_quiet() as i16);
+                let hist_score =
+                    side_history[m.start_sq as usize][m.end_sq as usize] * is_unmatched_quiet;
+
+                m.pv_score = (m.pv_score * remains_unchanged) + added_score + hist_score;
             }
         }
 
@@ -1155,118 +1167,15 @@ impl ChessBoard {
         self.ply += 1;
     }
 
-    pub fn compute_pinned_mask_with_custom_state(&self, custom_occupancy: u64, friendly_pieces: u64, stm: usize) -> u64 {
-        let opponent_side = 1 - stm;
-        let king_sq = self.kings[stm].trailing_zeros() as u8;
-
-        // 1. Gather all sliding pinners using X-ray lookups matching the custom sandbox layout
-        let friendly_blockers_ortho = rook_attack_paths(king_sq, custom_occupancy) & friendly_pieces;
-        let orthogonal_pinners = rook_attack_paths(king_sq, custom_occupancy ^ friendly_blockers_ortho) 
-            & (self.rooks[opponent_side] | self.queens[opponent_side]);
-
-        let friendly_blockers_diag = bishop_attack_paths(king_sq, custom_occupancy) & friendly_pieces;
-        let diagonal_pinners = bishop_attack_paths(king_sq, custom_occupancy ^ friendly_blockers_diag) 
-            & (self.bishops[opponent_side] | self.queens[opponent_side]);
-
-        let active_pinners = orthogonal_pinners | diagonal_pinners;
-        let mut pinned_mask = 0u64;
-
-        // 2. Identify which internal friendly blockers sit perfectly online with active threats
-        let mut potential_pieces = friendly_blockers_ortho | friendly_blockers_diag;
-        while potential_pieces != 0 {
-            let p_sq = potential_pieces.trailing_zeros() as u8;
-            let single_friendly_piece = 1u64 << p_sq;
-
-            let mut pinners = active_pinners;
-            while pinners != 0 {
-                let pinner_sq = pinners.trailing_zeros() as u8;
-                if Self::aligned(p_sq, pinner_sq, king_sq) {
-                    pinned_mask |= single_friendly_piece;
-                    break;
-                }
-                pinners &= pinners - 1;
-            }
-            potential_pieces &= potential_pieces - 1;
+    /// Pulls the least valuable piece out of the attacker pool for `stm` (0 = White, 1 = Black).
+    /// Lightweight version for move ordering: skips pin masks and king check-legality simulations.
+    #[inline]
+    pub fn get_least_valuable_attacker(&self, attackers_pool: u64, stm: usize) -> (u8, BoardPiece) {
+        let pool = attackers_pool & self.all_pieces[stm];
+        if pool == 0 {
+            return (0, BoardPiece::NONE);
         }
 
-        pinned_mask
-    }
-
-    #[inline(always)]
-    pub fn aligned(p_sq: u8, target_sq: u8, king_sq: u8) -> bool {
-        let p_rank = (p_sq >> 3) as i8;
-        let p_file = (p_sq & 7) as i8;
-        
-        let t_rank = (target_sq >> 3) as i8;
-        let t_file = (target_sq & 7) as i8;
-        
-        let k_rank = (king_sq >> 3) as i8;
-        let k_file = (king_sq & 7) as i8;
-
-        // Isolate vectors from the King to the Pinned piece and Target square
-        let dr_p = p_rank - k_rank;
-        let df_p = p_file - k_file;
-        
-        let dr_t = t_rank - k_rank;
-        let df_t = t_file - k_file;
-
-        // 1. Check if all three squares are colinear
-        let colinear = (dr_p * df_t) == (dr_t * df_p);
-
-        // 2. Check if the line matches a valid orthogonal or perfect 45-degree diagonal ray
-        let valid_ray = (dr_p == 0) | (df_p == 0) | ((dr_p * dr_p) == (df_p * df_p));
-
-        // 3. Directional Guard via Dot Product
-        let same_direction = (dr_p * dr_t + df_p * df_t) >= 0;
-
-        colinear & valid_ray & same_direction
-    }
-    
-    /// Generates sliding attacks on the fly using your engine's ray paths.
-    fn get_slider_attackers(&self, target_sq: u8, occupied: u64) -> u64 {
-        let mut attackers = 0u64;
-
-        // Bishop-like attacks (Bishops and Queens from both sides)
-        let bishop_rays = bishop_attack_paths(target_sq, occupied);
-        let diagonal_pieces = self.bishops[0] | self.bishops[1] | self.queens[0] | self.queens[1];
-        attackers |= bishop_rays & diagonal_pieces;
-
-        // Rook-like attacks (Rooks and Queens from both sides)
-        let rook_rays = rook_attack_paths(target_sq, occupied);
-        let orthogonal_pieces = self.rooks[0] | self.rooks[1] | self.queens[0] | self.queens[1];
-        attackers |= rook_rays & orthogonal_pieces;
-
-        attackers
-    }
-
-    /// Pulls the least valuable piece out of the attacker pool for the active side to move (stm).
-    pub fn get_least_valuable_attacker(
-        &self, 
-        attackers_pool: u64, 
-        pinned_mask: u64, 
-        king_sq: u8, 
-        target_sq: u8,
-        stm: usize,
-        occupancy: u64 
-    ) -> (u8, BoardPiece) {
-        let mut pool = attackers_pool;
-
-        // --- PIN FILTRATION ---
-        let pinned_attackers = pool & pinned_mask;
-        if pinned_attackers != 0 {
-            let mut temp = pinned_attackers;
-            while temp != 0 {
-                let p_sq = temp.trailing_zeros() as u8;
-                
-                // If the pinned piece attempts to move off its pin line, eliminate it from this turn's pool
-                if !Self::aligned(p_sq, target_sq, king_sq) {
-                    pool &= !(1u64 << p_sq);
-                }
-                temp &= temp - 1;
-            }
-        }
-
-        // --- LEAST VALUABLE PIECE CHECKS ---
         let pawns = pool & self.pawns[stm];
         if pawns != 0 {
             return (pawns.trailing_zeros() as u8, if stm == 0 { BoardPiece::WPAWN } else { BoardPiece::BPAWN });
@@ -1292,45 +1201,8 @@ impl ChessBoard {
             return (queens.trailing_zeros() as u8, if stm == 0 { BoardPiece::WQUEEN } else { BoardPiece::BQUEEN });
         }
 
-        // --- KING RECAPTURE PROTECTION ---
         let kings = pool & self.kings[stm];
         if kings != 0 {
-            let opponent_side = 1 - stm;
-
-            // 1. Isolate direct opponent defenders currently in the pool.
-            // Since pool is already pre-filtered in the SEE loop by the active live side masks,
-            // we simply subtract the active stm's known pieces. Everything left belongs to alive opponents!
-            let opponent_attackers_in_pool = pool & !self.all_pieces[stm];
-            
-            // If the opponent has ANY direct leaper or remaining attacker currently targeting this square,
-            // the king cannot move into check. Break the chain immediately.
-            let direct_opponent_leapers = opponent_attackers_in_pool & (
-                self.pawns[opponent_side] | self.knights[opponent_side] | self.kings[opponent_side]
-            );
-            if direct_opponent_leapers != 0 {
-                return (0, BoardPiece::NONE);
-            }
-
-            // 2. Check live sliding attacks targeting the square if the king lands on it.
-            let king_bit = 1u64 << kings.trailing_zeros();
-            let safe_occ = occupancy ^ king_bit;
-
-            // Generate fresh diagonal paths from target_sq and ensure no ghost sliders are registered
-            let diagonal_threats = bishop_attack_paths(target_sq, safe_occ) 
-                & opponent_attackers_in_pool
-                & (self.bishops[opponent_side] | self.queens[opponent_side]);
-            if diagonal_threats != 0 {
-                return (0, BoardPiece::NONE);
-            }
-
-            // Generate fresh orthogonal paths from target_sq and ensure no ghost sliders are registered
-            let orthogonal_threats = rook_attack_paths(target_sq, safe_occ) 
-                & opponent_attackers_in_pool
-                & (self.rooks[opponent_side] | self.queens[opponent_side]);
-            if orthogonal_threats != 0 {
-                return (0, BoardPiece::NONE);
-            }
-
             return (kings.trailing_zeros() as u8, if stm == 0 { BoardPiece::WKING } else { BoardPiece::BKING });
         }
 
@@ -1363,96 +1235,104 @@ impl ChessBoard {
         leapers
     }
 
-    // Static Exchange Evaluation (SEE)
-    pub fn static_exchange_evaluation(&self, forward_move: ForwardMove) -> i16 {
-        let from_sq = forward_move.start_sq;
-        let target_sq = forward_move.end_sq;
-        let capture_sq = forward_move.capture_sq;
+    /// Generates sliding attacks on the fly using your engine's ray paths.
+    fn get_slider_attackers(&self, target_sq: u8, occupied: u64) -> u64 {
+        let mut attackers = 0u64;
 
+        // Bishop-like attacks (Bishops and Queens from both sides)
+        let bishop_rays = bishop_attack_paths(target_sq, occupied);
+        let diagonal_pieces = self.bishops[0] | self.bishops[1] | self.queens[0] | self.queens[1];
+        attackers |= bishop_rays & diagonal_pieces;
+
+        // Rook-like attacks (Rooks and Queens from both sides)
+        let rook_rays = rook_attack_paths(target_sq, occupied);
+        let orthogonal_pieces = self.rooks[0] | self.rooks[1] | self.queens[0] | self.queens[1];
+        attackers |= rook_rays & orthogonal_pieces;
+
+        attackers
+    }
+
+    // Used for Move Ordering Heuristic (matches `chess_board.see(start_sq, target_sq, attacker_val, victim_val)`)
+    pub fn see(&self, start_sq: u8, target_sq: u8, attacker_val: i16, victim_val: i16) -> i16 {
         let stm = self.player_index(self.active_player);
-        
-        let mut capture_gain = [0i16; 32];
-        let mut defender = 0;
 
-        let piece_moving = self.mailbox[from_sq as usize];
-        let piece_captured = self.mailbox[capture_sq as usize];
-        
-        let base_captured_value = piece_value(piece_captured);
-        let mut current_piece_value = piece_value(piece_moving);
-        
-        let promotion_bonus = promotion_bonus(forward_move);
-        capture_gain[defender] = base_captured_value + promotion_bonus;
-        current_piece_value += promotion_bonus;
-        
+        let mut capture_gain = [0i16; 32];
+        let mut depth = 0;
+
+        capture_gain[depth] = victim_val;
+        let mut current_piece_value = attacker_val;
+
         // 1. Initial State Sandbox
-        let from_bb = 1u64 << from_sq;
-        let cap_bb = 1u64 << capture_sq;
+        let from_bb = 1u64 << start_sq;
         let target_bb = 1u64 << target_sq;
 
-        let mut side_pieces = [self.all_pieces[0], self.all_pieces[1]];
-        side_pieces[stm] &= !from_bb;
-        side_pieces[1 - stm] &= !cap_bb;
+        let mut live_pieces = (self.all_pieces[0] | self.all_pieces[1]) & !from_bb & !target_bb;
+        let mut occupancy = live_pieces | target_bb;
 
-        let mut occupancy = (side_pieces[0] | side_pieces[1]) | target_bb;
-
-        // Compute pinned pieces against the updated occupancy (handles en-passant & discovered pins)
-        let pinned_masks = [
-            self.compute_pinned_mask_with_custom_state(occupancy, side_pieces[0], 0),
-            self.compute_pinned_mask_with_custom_state(occupancy, side_pieces[1], 1),
-        ];
-
-        // 2. Initial Attack Pool Construction
+        // 2. Initial Attack Pool Construction (reusing existing helpers)
         let mut attackers_pool = (self.get_leaper_attacks_to(target_sq)
             | self.get_slider_attackers(target_sq, occupancy))
-            & (side_pieces[0] | side_pieces[1]);
+            & live_pieces;
 
         let mut loop_stm = 1 - stm;
 
         // 3. Recapture Simulation Loop
         while attackers_pool != 0 {
-            let defender_king_sq = self.kings[loop_stm].trailing_zeros() as u8;
-            
-            // Fast, cheap retrieval using our single-pass pre-calculated pin-mask
-            let current_pinned_mask = pinned_masks[loop_stm];
-
-            let (att_sq, att_piece) = self.get_least_valuable_attacker(
-                attackers_pool, 
-                current_pinned_mask, 
-                defender_king_sq, 
-                target_sq,
-                loop_stm,
-                occupancy
-            );
-
-            if att_piece == BoardPiece::NONE {
-                break; 
+            let (attacker_sq, attacker_piece) = self.get_least_valuable_attacker(attackers_pool, loop_stm);
+            if attacker_piece == BoardPiece::NONE {
+                break;
             }
 
-            defender += 1;
-            // Standard Negamax exchange calculation step
-            capture_gain[defender] = current_piece_value - capture_gain[defender - 1];
-            current_piece_value = piece_value(att_piece);
+            depth += 1;
+            capture_gain[depth] = current_piece_value - capture_gain[depth - 1];
 
-            // Update sandbox tracking arrays
-            let clear_mask = !(1u64 << att_sq);
-            occupancy &= clear_mask;
-            side_pieces[loop_stm] &= clear_mask;
+            // Stand-pat pruning: if losing the current piece still leaves us ahead, stop
+            if (-capture_gain[depth - 1]).max(capture_gain[depth]) < 0 {
+                break;
+            }
 
-            // Re-calculate attacks looking through cleared slider lines
-            attackers_pool = self.get_leaper_attacks_to(target_sq) 
-                | self.get_slider_attackers(target_sq, occupancy);
-            attackers_pool &= side_pieces[0] | side_pieces[1];
+            // Remove attacker from occupancy & live pieces, then uncover X-ray sliders via existing helper
+            let attacker_bb = 1u64 << attacker_sq;
+            live_pieces &= !attacker_bb;
+            occupancy ^= attacker_bb;
 
+            attackers_pool = (attackers_pool | self.get_slider_attackers(target_sq, occupancy)) & live_pieces;
+
+            current_piece_value = piece_value(attacker_piece);
             loop_stm = 1 - loop_stm;
         }
 
-        // 4. Corrected Minimax Rollback (Min Bound Truncation)
-        while defender > 0 {
-            capture_gain[defender - 1] = (-capture_gain[defender]).min(capture_gain[defender - 1]);
-            defender -= 1;
+        // 4. Negamax Backup
+        while depth > 1 {
+            depth -= 1;
+            capture_gain[depth - 1] = -((-capture_gain[depth - 1]).max(capture_gain[depth]));
         }
 
         capture_gain[0]
     }
 
+    /// Pure material evaluation from the side-to-move's perspective (100/300/300/500/900).
+    #[inline]
+    pub fn material_eval(&self) -> i16 {
+        let stm_idx = self.player_index(self.active_player);
+        let opp_idx = 1 - stm_idx;
+
+        let mut score: i16 = 0;
+
+        let mut stm_occ = self.all_pieces[stm_idx] & !self.kings[stm_idx];
+        while stm_occ != 0 {
+            let sq = stm_occ.trailing_zeros() as usize;
+            score += piece_value(self.mailbox[sq]);
+            stm_occ &= stm_occ - 1;
+        }
+
+        let mut opp_occ = self.all_pieces[opp_idx] & !self.kings[opp_idx];
+        while opp_occ != 0 {
+            let sq = opp_occ.trailing_zeros() as usize;
+            score -= piece_value(self.mailbox[sq]);
+            opp_occ &= opp_occ - 1;
+        }
+
+        score
+    }
 }
