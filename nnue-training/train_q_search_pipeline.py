@@ -24,7 +24,7 @@ SCALE_MAX = 1.0                # Bounded Clipped ReLU limit
 # --- Step-Based Architecture Configuration ---
 # Auto-calculate exact step parameters from compiled files
 BATCH_SIZE = 8192
-TOTAL_EPOCHS = 3
+TOTAL_EPOCHS = 5
 
 # Mixed Data Sets
 CLEAN_DATASET_DIR = "./balanced_shards" 
@@ -81,27 +81,23 @@ class AggressiveMemoryCleanup(keras.callbacks.Callback):
     def on_epoch_end(self, epoch, logs=None):
         gc.collect() 
 
-class QuietGateNNUE(Model):
+class L1Classifier(Model):
     def __init__(
         self,
         input_features,
         nnue_path="nnue_weights.bin",
         scale_max=1.0,
-        alpha_leak=0.01,
-        noisy_prior=0.25,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.input_features = input_features
         self.nnue_path = nnue_path
         self.scale_max = scale_max
-        self.alpha_leak = alpha_leak
-        self.noisy_prior = noisy_prior
         self.max_active_features = MAX_ACTIVE_FEATURES
 
-        # --- Load & Quantization-Align Frozen Accumulator from .nnue ---
+        # --- Load Frozen Accumulator ---
         acc_elements = self.input_features * 256
-        acc_bytes = acc_elements * 2  # i16 = 2 bytes
+        acc_bytes = acc_elements * 2
 
         with open(self.nnue_path, "rb") as f:
             raw_bytes = f.read(acc_bytes)
@@ -117,7 +113,6 @@ class QuietGateNNUE(Model):
         full_embedding = np.zeros((self.input_features + 1, 256), dtype=np.float32)
         full_embedding[1 : self.input_features + 1, :] = w1_real
 
-        # --- Architecture Layer Instantiations ---
         self.embedding_layer = layers.Embedding(
             input_dim=self.input_features + 1,
             output_dim=256,
@@ -128,92 +123,67 @@ class QuietGateNNUE(Model):
         )
 
         self.concat = layers.Concatenate(name="perspective_multiplex")
-
         hidden_init = keras.initializers.HeNormal(seed=42)
-        prior_logit = float(np.log(self.noisy_prior / (1.0 - self.noisy_prior)))
-        prior_bias_init = keras.initializers.Constant(prior_logit)
 
+        # L1-Resident Head: 512 -> 16 -> 32 -> 1 (8,932 bytes / 8.72 KB int8 weights)
         self.dense2 = layers.Dense(
-            32,
+            16,
             activation=None,
             use_bias=True,
             kernel_initializer=hidden_init,
-            name="noisy_hidden_layer_2",
+            name="l1_hidden_layer_1",
         )
         self.dense3 = layers.Dense(
             32,
             activation=None,
             use_bias=True,
             kernel_initializer=hidden_init,
-            name="noisy_hidden_layer_3",
+            name="l1_hidden_layer_2",
         )
         self.noisy_gate = layers.Dense(
             1,
             activation=None,
             use_bias=True,
             kernel_initializer=hidden_init,
-            bias_initializer=prior_bias_init,
+            bias_initializer="zeros",
             name="noisy_gate",
         )
 
     def get_config(self):
-        """
-        Enables Keras to cleanly serialize and recreate this exact model configuration
-        during ModelCheckpoint saving and loading operations.
-        """
         config = super().get_config()
         config.update(
             {
                 "input_features": self.input_features,
                 "nnue_path": self.nnue_path,
                 "scale_max": self.scale_max,
-                "alpha_leak": self.alpha_leak,
-                "noisy_prior": self.noisy_prior,
             }
         )
         return config
-
-    def safe_leaky_clipped_relu(self, x):
-        floor_handled = keras.ops.maximum(x, 0.0) + self.alpha_leak * keras.ops.minimum(x, 0.0)
-        capped = keras.ops.minimum(floor_handled, self.scale_max)
-        overshoot = keras.ops.maximum(floor_handled - self.scale_max, 0.0)
-        return capped + (self.alpha_leak * overshoot)
 
     def call(self, inputs, training=False):
         active_input = inputs["active_features"]
         passive_input = inputs["passive_features"]
 
-        # Create binary masks (1.0 for valid features, 0.0 for padding index 0)
         a_mask = keras.ops.expand_dims(keras.ops.cast(active_input != 0, "float32"), -1)
         p_mask = keras.ops.expand_dims(keras.ops.cast(passive_input != 0, "float32"), -1)
 
-        # Look up frozen quantized embeddings and zero out padded entries before summing
         a_embed = self.embedding_layer(active_input) * a_mask
         p_embed = self.embedding_layer(passive_input) * p_mask
 
-        a_acc_raw = keras.ops.sum(a_embed, axis=1)
-        p_acc_raw = keras.ops.sum(p_embed, axis=1)
+        # Hard clip frozen accumulator to [0.0, 1.0]
+        a_act = keras.ops.clip(keras.ops.sum(a_embed, axis=1), 0.0, self.scale_max)
+        p_act = keras.ops.clip(keras.ops.sum(p_embed, axis=1), 0.0, self.scale_max)
 
-        # Activate each perspective separately before concatenating (matches StockfishNNUE)
-        a_act = self.safe_leaky_clipped_relu(a_acc_raw)
-        p_act = self.safe_leaky_clipped_relu(p_acc_raw)
+        merged = self.concat([a_act, p_act])  # 512 features
 
-        merged = self.concat([a_act, p_act])
+        # Clipped ReLU [0.0, 1.0] for exact 1:1 parity with Rust u8/i16 SIMD
+        x2_act = keras.ops.clip(self.dense2(merged), 0.0, self.scale_max)
+        x3_act = keras.ops.clip(self.dense3(x2_act), 0.0, self.scale_max)
 
-        x2_raw = self.dense2(merged)
-        x2_act = self.safe_leaky_clipped_relu(x2_raw)
-
-        x3_raw = self.dense3(x2_act)
-        x3_act = self.safe_leaky_clipped_relu(x3_raw)
-
-        # Returns raw logits (compatible with binary_crossentropy(from_logits=True))
-        noisy_logits = self.noisy_gate(x3_act)
-
-        return noisy_logits
+        return self.noisy_gate(x3_act)  # Raw logits
 
     def train_step(self, data):
         x, y = data
-
         with tf.GradientTape() as tape:
             y_pred = self(x, training=True)
             loss = self.compute_loss(x=x, y=y, y_pred=y_pred)
@@ -242,65 +212,40 @@ class QuietGateNNUE(Model):
         results["loss"] = loss
         return results
 
-# --- Export NNUE Weights for Rust ---
-def export_dense_nnue_for_rust(model, file_path="model.nnue"):
+# --- Export L1-Resident Classifier Weights for Rust ---
+def export_l1_classifier_for_rust(model, file_path="l1_classifier.nnue"):
     with open(file_path, "wb") as f:
-        # 2. Hidden Layer 2 (256*2 -> 32)
-        # Input: i16 (Clipped from Accumulator) | Weights: i8 | Bias/Output: i32
-        # Shift Right by 7 (>> 7) before clipping to next input scale.
-        layer2 = model.get_layer("noisy_hidden_layer_2") 
+        # 1. Hidden Layer 1 (512 -> 16)
+        # Input: u8/i16 (scale 128) | Weights: i8 (scale 32) | Bias: i32 (scale 4096)
+        # Rust: Shift Right by 7 (>> 7) and clip to [0, 32]
+        layer1 = model.get_layer("l1_hidden_layer_1")
+        w1, b1 = layer1.get_weights()
+        w1_quant = np.ascontiguousarray(np.clip(np.round(w1.T * 32.0), -128, 127).astype(np.int8))
+        b1_quant = np.round(b1 * 4096.0).astype(np.int32)
+        f.write(w1_quant.tobytes())
+        f.write(b1_quant.tobytes())
+
+        # 2. Hidden Layer 2 (16 -> 32)
+        # Input: u8/i16 (scale 32) | Weights: i8 (scale 32) | Bias: i32 (scale 1024)
+        # Rust: Shift Right by 5 (>> 5) and clip to [0, 32]
+        layer2 = model.get_layer("l1_hidden_layer_2")
         w2, b2 = layer2.get_weights()
         w2_quant = np.ascontiguousarray(np.clip(np.round(w2.T * 32.0), -128, 127).astype(np.int8))
-        b2_quant = np.round(b2 * 4096.0).astype(np.int32) 
+        b2_quant = np.round(b2 * 1024.0).astype(np.int32)
         f.write(w2_quant.tobytes())
         f.write(b2_quant.tobytes())
-        print(f"-> Hidden Layer 2 serialized. Shape: {w2.shape} (Weights: i8 / Bias: i32) [Rust -> Shift >> 7]")
 
-        # 3. Hidden Layer 3 (32 -> 32)
-        # Input: i16 | Weights: i8 | Bias/Output: i32 
-        # Shift Right by 5 (>> 5) before clipping to next input scale.
-        layer3 = model.get_layer("noisy_hidden_layer_3")
-        w3, b3 = layer3.get_weights()
+        # 3. Output Layer (32 -> 1)
+        # Input: u8/i16 (scale 32) | Weights: i8 (scale 32) | Bias: i32 (scale 1024)
+        # Rust: Raw i32 sum is (logit * 1024). No final shift needed!
+        output_layer = model.get_layer("noisy_gate")
+        w3, b3 = output_layer.get_weights()
         w3_quant = np.ascontiguousarray(np.clip(np.round(w3.T * 32.0), -128, 127).astype(np.int8))
         b3_quant = np.round(b3 * 1024.0).astype(np.int32)
         f.write(w3_quant.tobytes())
         f.write(b3_quant.tobytes())
-        print(f"-> Hidden Layer 3 serialized. Shape: {w3.shape} (Weights: i8 / Bias: i32) [Rust -> Shift >> 5]")
 
-        # 4. Output Layer (32 -> 1)
-        # Input: i16 | Weights: i8 | Bias/Output: i32 
-        # Shift Right by 5 (>> 5) to get final scaled score.
-        output_layer = model.get_layer("noisy_gate")
-        w4, b4 = output_layer.get_weights()
-        w4_quant = np.ascontiguousarray(np.clip(np.round(w4.T * 32.0), -128, 127).astype(np.int8))
-        b4_quant = np.round(b4 * 1024.0).astype(np.int32)
-        f.write(w4_quant.tobytes())
-        f.write(b4_quant.tobytes())
-        print(f"-> Output Layer serialized. Shape: {w4.shape} (Weights: i8 / Bias: i32) [Rust -> Shift >> 10]")
-
-    print(f"\n[SUCCESS] Safe NNUE file successfully compiled and written to: {file_path}")
-
-def quiet_loss(y_true, y_pred_logits):
-    # y_true: 1.0 = noisy, 0.0 = quiet
-    loss = tf.nn.sigmoid_cross_entropy_with_logits(
-        labels=tf.cast(y_true, tf.float32),
-        logits=y_pred_logits,
-    )
-    return tf.reduce_mean(loss)
-
-def q_search_prob_error(y_true, y_pred_logits):
-    # Converts raw logits to [0, 1] probabilities before measuring error
-    probs = keras.ops.sigmoid(y_pred_logits)
-    avg_error = keras.ops.mean(keras.ops.abs(y_true - probs))
-    return avg_error
-
-def q_search_hard_error(y_true, y_pred_logits):
-    # Ensure y_true is bounded to [0.0, 1.0]
-    y_true_clipped = keras.ops.clip(keras.ops.cast(y_true, "float32"), 0.0, 1.0)
-    # Exact 0 vs 1 prediction (logit > 0.0 -> 1.0, else 0.0)
-    hard_preds = keras.ops.cast(y_pred_logits > 0.0, dtype="float32")
-    error = keras.ops.mean(keras.ops.abs(y_true_clipped - hard_preds))
-    return keras.ops.clip(error, 0.0, 1.0)
+    print(f"[SUCCESS] L1 Classifier (8,932 bytes / 8.72 KB) written to: {file_path}")
 
 class LogitRecall(keras.metrics.Recall):
     def __init__(self, threshold=0.5, name="recall", **kwargs):
@@ -327,7 +272,7 @@ class LogitSkippedRate(keras.metrics.Metric):
 
 def train_nnue_on_fens():
     # Setup Model
-    model = QuietGateNNUE(
+    model = L1Classifier(
         input_features=INPUT_FEATURES,
         nnue_path="nnue_weights.bin",
         scale_max=SCALE_MAX,
@@ -339,29 +284,29 @@ def train_nnue_on_fens():
         val_dir="./balanced_shards/validation",
         batch_size=BATCH_SIZE
     )
-    
+
+    total_steps = STEPS_PER_EPOCH * TOTAL_EPOCHS
+    warmup_steps = 2000
+
     lr_schedule = keras.optimizers.schedules.CosineDecay(
-        initial_learning_rate=1.0e-5,
-        decay_steps=STEPS_PER_EPOCH * TOTAL_EPOCHS,
-        alpha=1.0e-2,
-        warmup_target=1.0e-3,
-        warmup_steps=0.025 * STEPS_PER_EPOCH * TOTAL_EPOCHS,
+        initial_learning_rate=1e-5,
+        decay_steps=total_steps - warmup_steps,
+        warmup_target=3e-3,
+        warmup_steps=warmup_steps,
+        alpha=1e-5 / 3e-3,
     )
 
-    stockfish_optimizer = keras.optimizers.AdamW(
+    optimizer = keras.optimizers.AdamW(
         learning_rate=lr_schedule,
-        beta_2=0.99,
-        weight_decay=1.0e-6,
-        epsilon=1e-5,
-        global_clipnorm=1.0
+        weight_decay=1e-5,
     )
-    stockfish_optimizer.exclude_from_weight_decay(var_names=["bias"])
 
     model.compile(
-        optimizer=stockfish_optimizer,
-        loss=quiet_loss,
+        optimizer=optimizer,
+        loss=keras.losses.BinaryCrossentropy(from_logits=True),
         metrics=[
-            keras.metrics.AUC(from_logits=True, name="pr_auc", curve="PR"),
+            keras.metrics.BinaryAccuracy(threshold=0.0, name="acc"),
+            keras.metrics.AUC(from_logits=True, curve="PR", name="pr_auc"),
         ],
     )
 
@@ -463,4 +408,4 @@ if __name__ == "__main__":
     trained_model = train_nnue_on_fens()
 
     # Export the Model
-    export_dense_nnue_for_rust(trained_model, BIN_SAVE_PATH)
+    export_l1_classifier_for_rust(trained_model, BIN_SAVE_PATH)

@@ -40,15 +40,23 @@ pub fn queen_moves(
         while queen_captures != 0 {
             let target = queen_captures.trailing_zeros() as u8;
 
-            let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-            let pv_score = 10_000 + (captured_piece_val * 10) - 900; 
+            let victim_val = piece_value(chess_board.mailbox_piece(target));
+            let attacker_val: i16 = 900;
+            let mvv_lva = (victim_val * 10) - attacker_val;
 
-            moves.push(ForwardMove { 
-                start_sq: queen, 
-                end_sq: target, 
+            // Evaluate the exchange sequence starting with the queen
+            let see_score = chess_board.see(queen, target, attacker_val, victim_val);
+
+            // Free pieces and QxQ get +10_000; defended minor/rook/pawn captures get -10_000
+            let tier_sign = ((see_score >= 0) as i16) * 2 - 1;
+            let pv_score = (tier_sign * 10_000) + mvv_lva;
+
+            moves.push(ForwardMove {
+                start_sq: queen,
+                end_sq: target,
                 capture_sq: target,
-                move_type: MoveFlag::CAPTURE, 
-                pv_score 
+                move_type: MoveFlag::CAPTURE,
+                pv_score,
             });
             queen_captures &= queen_captures - 1;
         }

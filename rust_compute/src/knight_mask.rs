@@ -67,18 +67,24 @@ pub fn knight_moves(
         while knight_captures != 0 {
             let target = knight_captures.trailing_zeros() as u8;
 
-            let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-            let pv_score = 10_000 + (captured_piece_val * 10) - 300; 
+            let victim_val = piece_value(chess_board.mailbox_piece(target));
+            let attacker_val: i16 = 300;
+            let mvv_lva = (victim_val * 10) - attacker_val;
 
-            moves.push(
-                ForwardMove { 
-                    start_sq: knight, 
-                    end_sq: target, 
-                    capture_sq: target,
-                    move_type: MoveFlag::CAPTURE, 
-                    pv_score 
-                }
-            );
+            // Evaluate the exchange sequence starting with the knight
+            let see_score = chess_board.see(knight, target, attacker_val, victim_val);
+
+            // Good/equal captures (SEE >= 0) -> +10_000; losing captures (SEE < 0) -> -10_000
+            let tier_sign = ((see_score >= 0) as i16) * 2 - 1;
+            let pv_score = (tier_sign * 10_000) + mvv_lva;
+
+            moves.push(ForwardMove {
+                start_sq: knight,
+                end_sq: target,
+                capture_sq: target,
+                move_type: MoveFlag::CAPTURE,
+                pv_score,
+            });
             knight_captures &= knight_captures - 1;
         }
 

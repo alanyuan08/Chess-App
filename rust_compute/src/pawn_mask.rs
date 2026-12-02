@@ -11,6 +11,8 @@ const RANK_2: u64 = 0x0000_0000_0000_FF00;
 const RANK_7: u64 = 0x00FF_0000_0000_0000;
 const RANK_8: u64 = 0xFF00_0000_0000_0000;
 
+const EN_PASSANT_PV_SCORE: i16 = 10_900;
+
 // Return Squares that could be attacked / Used for King Safety
 #[inline(always)]
 pub fn white_pawn_attacks(white_pawns: u64) -> u64 {
@@ -184,8 +186,8 @@ pub fn white_pawn_moves(
     while right_capture_no_promotion != 0 {
         let target = right_capture_no_promotion.trailing_zeros() as u8;
 
-        let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-        let pv_score = 10_000 + (captured_piece_val * 10) - 100; 
+        let victim_val = piece_value(chess_board.mailbox_piece(target));
+        let pv_score = 10_000 + (victim_val * 10) - 100;
 
         moves.push(
             ForwardMove { 
@@ -282,14 +284,13 @@ pub fn white_pawn_moves(
     let mut left_attackers = (en_passant_board >> 9) & NOT_H_FILE & white_pawns;
     while left_attackers != 0 {
         let from = left_attackers.trailing_zeros() as u8;
-        let pv_score = 10_900;
         moves.push(
             ForwardMove { 
                 start_sq: from, 
                 end_sq: from + 9, 
                 capture_sq: from + 1, 
                 move_type: MoveFlag::ENPASSANT, 
-                pv_score 
+                pv_score: EN_PASSANT_PV_SCORE 
             }
         );
         left_attackers &= left_attackers - 1;
@@ -298,14 +299,13 @@ pub fn white_pawn_moves(
     let mut right_attackers = (en_passant_board >> 7) & NOT_A_FILE & white_pawns;
     while right_attackers != 0 {
         let from = right_attackers.trailing_zeros() as u8;
-        let pv_score = 10_900; 
         moves.push(
             ForwardMove { 
                 start_sq: from, 
                 end_sq: from + 7, 
                 capture_sq: from - 1,
                 move_type: MoveFlag::ENPASSANT, 
-                pv_score 
+                pv_score: EN_PASSANT_PV_SCORE 
             }
         );
         right_attackers &= right_attackers - 1;
@@ -529,7 +529,6 @@ pub fn black_pawn_moves(
     let mut left_attackers = (en_passant_board << 7) & NOT_H_FILE & black_pawns;
     while left_attackers != 0 {
         let from = left_attackers.trailing_zeros() as u8;
-        let pv_score = 10_900; 
 
         moves.push(
             ForwardMove { 
@@ -537,7 +536,7 @@ pub fn black_pawn_moves(
                 end_sq: from - 7, 
                 capture_sq: from + 1,
                 move_type: MoveFlag::ENPASSANT, 
-                pv_score  
+                pv_score: EN_PASSANT_PV_SCORE  
             }
         );
         left_attackers &= left_attackers - 1;
@@ -546,7 +545,6 @@ pub fn black_pawn_moves(
     let mut right_attackers = (en_passant_board << 9) & NOT_A_FILE & black_pawns;
     while right_attackers != 0 {
         let from = right_attackers.trailing_zeros() as u8;
-        let pv_score = 10_900; 
 
         moves.push(
             ForwardMove { 
@@ -554,7 +552,7 @@ pub fn black_pawn_moves(
                 end_sq: from - 9, 
                 capture_sq: from - 1,
                 move_type: MoveFlag::ENPASSANT, 
-                pv_score   
+                pv_score: EN_PASSANT_PV_SCORE   
             }
         );
         right_attackers &= right_attackers - 1;

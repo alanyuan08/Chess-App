@@ -28,6 +28,7 @@ pub struct SearchWorker  {
     position_stack_len: usize,
 
     killer_move_table: [[ForwardMove; 2]; 128],
+    butterfly_history: [[[i16; 64]; 64]; 2],
     thread_id: usize,
 
     thread_buffer: NnueInferenceBuffer,
@@ -63,6 +64,7 @@ impl SearchWorker {
             transposition_table,
 
             killer_move_table: [[ForwardMove::NULL_MOVE; 2]; 128],
+            butterfly_history: [[[0; 64]; 64]; 2],
             thread_id,
 
             thread_buffer: NnueInferenceBuffer::default(),
@@ -73,6 +75,57 @@ impl SearchWorker {
         }
     }
 
+    /// Call on `ucinewgame` (or fresh FEN setup) to reset quiet move statistics.
+    pub fn clear_butterfly_history(&mut self) {
+        self.butterfly_history = [[[0; 64]; 64]; 2];
+    }
+
+    /// Call once at the start of `root_search` (each turn) to retain useful patterns while decaying stale ones.
+    pub fn age_butterfly_history(&mut self) {
+        for side in 0..2 {
+            for from in 0..64 {
+                for to in 0..64 {
+                    self.butterfly_history[side][from][to] >>= 1;
+                }
+            }
+        }
+    }
+
+    /// Gravity formula: adds `bonus` while smoothly clamping entries within [-350, 350]
+    /// so quiet history never outranks Killer Moves (K0 = 500, K1 = 400).
+    #[inline(always)]
+    fn update_history_entry(entry: &mut i16, bonus: i32) {
+        let clamped_bonus = bonus.clamp(-40, 40);
+        let current = *entry as i32;
+        *entry = (current + clamped_bonus - (current * clamped_bonus.abs()) / 350) as i16;
+    }
+
+    /// Call inside `negamax` when a quiet move (`forward_move.is_quiet()`) causes a beta cutoff (`alpha >= beta`).
+    #[inline]
+    pub fn update_butterfly_history(
+        &mut self,
+        stm: usize,
+        depth: i32,
+        best_move: ForwardMove,
+        failed_quiets: &[ForwardMove],
+    ) {
+        let bonus = depth * depth;
+
+        // Reward the quiet move that caused the cutoff
+        Self::update_history_entry(
+            &mut self.butterfly_history[stm][best_move.start_sq as usize][best_move.end_sq as usize],
+            bonus,
+        );
+
+        // Apply malus to earlier quiet moves that failed to produce a cutoff
+        for mv in failed_quiets {
+            Self::update_history_entry(
+                &mut self.butterfly_history[stm][mv.start_sq as usize][mv.end_sq as usize],
+                -bonus,
+            );
+        }
+    }
+
     pub fn compute_volatility_target(&mut self, fen: &str) -> f32 {
         // 1. Reset per-position traversal & node counters cleanly
         self.nodes_processed = 0;
@@ -80,33 +133,24 @@ impl SearchWorker {
         self.history_index = 0;
         self.age = self.age.wrapping_add(1);
 
-        // 1. Load FEN & refresh self.board_accumulator
-        let _ =  self.chess_board.set_fen(fen, &mut self.board_accumulator);
+        // 2. Load FEN & refresh self.board_accumulator
+        let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
 
-        // 2. Static NNUE evaluation
-        let static_a: i16 = self.chess_board.evaluate(
-            &self.board_accumulator,
-            &mut self.thread_buffer,
-        );
+        // 3. Pure material baseline
+        let static_a: i16 = self.chess_board.material_eval();
 
-        // 3. Window [static_a, static_a + 50]
+        // 4. Zero-window / narrow-window tactical Q-search [static_a, static_a + 50]
         let alpha = static_a;
         let beta = static_a.saturating_add(50);
 
-        let search_res = self.negamax(
-            2,
-            0,
-            alpha,
-            beta,
-            ForwardMove::NULL_MOVE,
-            false,
-        );
+        let q_score = self.tactical_qsearch(alpha, beta, 0);
 
-        // 5. Aggressive exponential ramp over [0.0, 50.0] (k = 8.0)
-        const K: f32 = 8.0;
-        let delta = ((search_res.score - static_a) as f32).clamp(0.0, 50.0);
-        (((K * (delta / 50.0)).exp() - 1.0) / (K.exp() - 1.0)).min(1.0)
-
+        // 5. Binary target: 1.0 if material swings >= 50 cp, else 0.0
+        if q_score - static_a >= 50 {
+            1.0
+        } else {
+            0.0
+        }
     }
 
     #[inline(always)]
@@ -121,6 +165,9 @@ impl SearchWorker {
     pub fn root_search(&mut self, engine_age: i8) -> (ForwardMove, usize, usize) {
         self.nodes_processed = 0;
         self.age = engine_age;
+
+        // Age butterfly history once per turn so useful patterns persist while stale ones decay
+        self.age_butterfly_history();
 
         let mut best_move_overall: ForwardMove = ForwardMove::NULL_MOVE;
         let mut depth = 1;
@@ -138,7 +185,7 @@ impl SearchWorker {
 
             let mut result = self.negamax(depth, 0, alpha, beta, best_move_overall, true);
 
-           // Fail-soft gradual aspiration widening loop
+            // Fail-soft gradual aspiration widening loop
             if !result.was_aborted && !self.stop_signal.load(Ordering::Relaxed) {
                 while result.score <= alpha || result.score >= beta {
                     if result.score <= alpha {
@@ -487,7 +534,7 @@ impl SearchWorker {
                         };
                     }
                     
-                    // True Vlaue is at most this high, Minimizer is interested
+                    // True Value is at most this high, Minimizer is interested
                     beta = cmp::min(beta, retrieved_score);
                 }  
             }
@@ -496,7 +543,7 @@ impl SearchWorker {
         // Leaf Node Condition -> Drop into Quiescence Search
         // Q-Search uses Hard-Cut Off and the value is bounded between alpha - beta
         if depth <= 0 {
-            return self.quiescence_search(alpha, beta, ply);
+            return self.quiescence_search(alpha, beta, ply, 0);
         }
 
         let static_eval = self.static_eval();
@@ -525,7 +572,7 @@ impl SearchWorker {
                         depth,
                         ply,
                         self.age,
-                        ForwardMove::NULL_MOVE,
+                        tt_hint,
                         HashFlag::LOWERBOUND,
                     );
                 }
@@ -591,7 +638,7 @@ impl SearchWorker {
                     depth,
                     ply,
                     self.age,
-                    ForwardMove::NULL_MOVE,
+                    tt_hint,
                     HashFlag::LOWERBOUND,
                 );
 
@@ -614,17 +661,13 @@ impl SearchWorker {
             tt_hint,
             ply,
             &self.killer_move_table,
+            &self.butterfly_history,
             false,
         );
 
-        // 6. Move Search Loop (Branchless)
+        // 6. Move Search Loop
         let is_high_confidence = static_eval.abs() <= 100;
         let can_prune_safely = !is_pv & !king_in_check & (alpha.abs() < MATE_THRESHOLD - 256);
-
-        // Tactical capture futility: 45 when high-confidence, 90 otherwise
-        let can_tactical_prune = can_prune_safely & (depth <= 4);
-        let base_tactical_margin = 105 - (is_high_confidence as i16) * 45;
-        let tactical_margin = base_tactical_margin + (60 * depth as i16);
 
         // Late Move Pruning (LMP): tighter limit when high-confidence & trailing alpha by > 60 cp
         let can_lmp = can_prune_safely & (depth <= 3);
@@ -633,9 +676,13 @@ impl SearchWorker {
         let lmp_limit = (3 + depth_sq) - tighten_lmp * (1 + (depth_sq + 1) / 2);
 
         let ply_idx = (ply as usize) & 127;
+        let stm = self.chess_board.player_index(self.chess_board.active_player());
+
+        // Track searched legal quiet moves so they receive malus if a later quiet move fails high
+        let mut failed_quiets = [ForwardMove::NULL_MOVE; 64];
+        let mut failed_quiet_count = 0;
 
         for forward_move in &gen_moves {
-            let is_quiet = matches!(forward_move.move_type, MoveFlag::MOVE);
             let is_capture = matches!(forward_move.move_type, MoveFlag::CAPTURE | MoveFlag::ENPASSANT);
             let is_promotion = matches!(
                 forward_move.move_type,
@@ -644,28 +691,9 @@ impl SearchWorker {
                     | MoveFlag::PROMOTIONBISHOP
                     | MoveFlag::PROMOTIONKNIGHT
             );
+            let is_quiet = !is_capture && !is_promotion;
             let is_killer = *forward_move == self.killer_move_table[ply_idx][0]
                 || *forward_move == self.killer_move_table[ply_idx][1];
-
-            // Skip SEE completely unless either:
-            //  (a) Frontier extension at depth == 1 needs to check `exact_see_score > 0`, OR
-            //  (b) Non-first move with king not in check needs SEE pruning / tactical futility
-            let need_see = is_capture
-                && ((depth == 1 && ply < 16) || (legal_moves_played > 0 && !king_in_check));
-
-            let exact_see_score = if need_see {
-                let victim_val = piece_value(self.chess_board.mailbox[forward_move.capture_sq as usize]);
-                let attacker_val = piece_value(self.chess_board.mailbox[forward_move.start_sq as usize]);
-
-                // MVV-LVA short-circuit: capturing a strictly higher-value piece is ALWAYS SEE > 0
-                if victim_val > attacker_val {
-                    victim_val - attacker_val
-                } else {
-                    self.chess_board.static_exchange_evaluation(*forward_move)
-                }
-            } else {
-                0
-            };
 
             self.process_forward_move(*forward_move);
 
@@ -684,26 +712,14 @@ impl SearchWorker {
                     self.process_backward_move();
                     continue;
                 }
-
-                // Linear Tactical Futility Gate
-                if can_tactical_prune
-                    && is_capture
-                    && static_eval + exact_see_score + tactical_margin < alpha
-                {
-                    self.process_backward_move();
-                    continue;
-                }
             }
 
             legal_moves_played += 1;
 
-            // 3. Surgical Frontier Extension:
-            // Only extends at depth == 1 on uncompensated captures (SEE > 0) or promotions,
-            // guaranteeing a full-width opponent reply against poisoned-pawn fork traps
-            // while avoiding depth explosion on routine SEE == 0 trades.
-            let extend_frontier = (depth == 1)
-                & ((is_capture & (exact_see_score > 0)) | is_promotion);
-
+            // 3. Frontier Extension (HalfKAv2_hm without threat inputs):
+            // Extends forcing/destabilizing moves at the horizon (depth == 1) so the opponent
+            // gets a full-width reply ply to resolve compound threats before entering qsearch.
+            let extend_frontier = (depth == 1) && (gives_check_after_move || is_promotion || is_capture);
             let next_depth = (depth - 1) + (extend_frontier as i8);
 
             // 4. Principal Variation Search (PVS) & Late Move Reductions (LMR)
@@ -801,14 +817,30 @@ impl SearchWorker {
                 if score > alpha {
                     alpha = score;
                     if alpha >= beta {
-                        // Update killer table on quiet beta-cutoffs
-                        if is_quiet && *forward_move != self.killer_move_table[ply_idx][0] {
-                            self.killer_move_table[ply_idx][1] = self.killer_move_table[ply_idx][0];
-                            self.killer_move_table[ply_idx][0] = *forward_move;
+                        if is_quiet {
+                            // Update killer table on quiet beta-cutoffs
+                            if *forward_move != self.killer_move_table[ply_idx][0] {
+                                self.killer_move_table[ply_idx][1] = self.killer_move_table[ply_idx][0];
+                                self.killer_move_table[ply_idx][0] = *forward_move;
+                            }
+
+                            // Reward cutoff quiet move & apply malus to earlier failed quiet moves
+                            self.update_butterfly_history(
+                                stm,
+                                depth as i32,
+                                *forward_move,
+                                &failed_quiets[..failed_quiet_count],
+                            );
                         }
                         break;
                     }
                 }
+            }
+
+            // Record searched legal quiet move for potential malus if a later quiet move causes a cutoff
+            if is_quiet && failed_quiet_count < 64 {
+                failed_quiets[failed_quiet_count] = *forward_move;
+                failed_quiet_count += 1;
             }
         }
 
@@ -876,7 +908,13 @@ impl SearchWorker {
     // Quiescence Search -> Q-Search only uses Score and was_aborted. 
     // Fail-Soft -> Allows the function to return a value completely outside the [alpha, beta] window
     // Hard Cut-Off -> Once a value causes alpha >= beta, stop the search
-    fn quiescence_search(&mut self, mut alpha: i16, beta: i16, ply: i16) -> SearchResult {        
+    pub fn quiescence_search(
+        &mut self,
+        mut alpha: i16,
+        beta: i16,
+        ply: i16,
+        q_ply: u8,
+    ) -> SearchResult {    
         // 1. Halt Signal
         if self.nodes_processed & 0x3FFF == 0 && self.stop_signal.load(Ordering::Relaxed) {
             return SearchResult { 
@@ -956,12 +994,10 @@ impl SearchWorker {
         let king_in_check = self.chess_board.is_in_check();
         let mut best_score;
         let mut best_move = ForwardMove::NULL_MOVE;
-        let pruning_baseline;
 
         if !king_in_check {
             let static_eval = self.static_eval();
             best_score = static_eval;
-            pruning_baseline = static_eval;
 
             if best_score >= beta {
                 let aborted = self.stop_signal.load(Ordering::Relaxed);
@@ -973,7 +1009,7 @@ impl SearchWorker {
                         Q_DEPTH_MARKER,
                         ply,
                         self.age,
-                        ForwardMove::NULL_MOVE,
+                        tt_hint,
                         HashFlag::LOWERBOUND,
                     );
                 }
@@ -990,48 +1026,28 @@ impl SearchWorker {
             }
         } else {
             best_score = -MATE_VALUE + ply;
-            pruning_baseline = alpha;
         }
 
         // Generate tactical moves (or all evasions if in check) onto the stack
         let mut gen_moves = ArrayVec::<ForwardMove, 256>::new();
         let mut legal_moves_played = 0;
 
-        let only_tactical = !king_in_check;
+        let is_first_qply = q_ply == 0;
+        let only_tactical = !king_in_check && !is_first_qply;
         self.chess_board.generate_moves(
             &mut gen_moves,
             ForwardMove::NULL_MOVE,
             tt_hint,
             ply,
             &self.killer_move_table,
+            &self.butterfly_history,
             only_tactical,
         );
 
         // 5. Quiescence Search (MVV-LVA Short-Circuit + Delta Pruning)
         for forward_move in &gen_moves {
-            // --- PRE-MOVE TACTICAL PRUNING GATES (Q-Search) ---
-            if !king_in_check
-                && !matches!(forward_move.move_type, MoveFlag::PROMOTIONQUEEN)
-            {
-                let victim_val = piece_value(self.chess_board.mailbox[forward_move.capture_sq as usize]);
+            let is_quiet = forward_move.is_quiet();
 
-                // Lossless pre-check: skips ray-casting SEE when even an undefended capture cannot reach alpha
-                if pruning_baseline + victim_val + 200 < alpha {
-                    continue;
-                }
-
-                // 1. Exact SEE Gate
-                let exact_see_score = self.chess_board.static_exchange_evaluation(*forward_move);
-                if exact_see_score < 0 {
-                    continue;
-                }
-
-                // 2. Exact Delta Pruning Gate
-                if pruning_baseline + exact_see_score + 200 < alpha {
-                    continue;
-                }
-            }
-            
             // --- STATE COMMITMENT & LEGALITY FILTER ---
             self.process_forward_move(*forward_move);
             if self.chess_board.is_previous_player_king_in_check() {
@@ -1039,28 +1055,34 @@ impl SearchWorker {
                 continue;
             }
 
+            // On q_ply == 0 (not in check), reject non-tactical moves that do NOT give check
+            if !king_in_check && is_first_qply && is_quiet && !self.chess_board.is_in_check() {
+                self.process_backward_move();
+                continue;
+            }
+
             legal_moves_played += 1;
 
             // --- RECURSIVE SEARCH CASCADE ---
-            let search_result = self.quiescence_search(-beta, -alpha, ply + 1);
+            let search_result = self.quiescence_search(-beta, -alpha, ply + 1, q_ply + 1);
             self.process_backward_move();
 
             if search_result.was_aborted {
-                return SearchResult { 
-                    score: 0, 
+                return SearchResult {
+                    score: 0,
                     best_move: ForwardMove::NULL_MOVE,
                     was_aborted: true,
                 };
             }
 
-            let score = -search_result.score;            
+            let score = -search_result.score;
             if score > best_score {
                 best_score = score;
                 best_move = *forward_move;
             }
 
-            if score >= beta { 
-                break; 
+            if score >= beta {
+                break;
             }
 
             if score > alpha {
@@ -1072,36 +1094,40 @@ impl SearchWorker {
         // 6. Checkmate/Stalemate Terminal Node Resolutions
         if legal_moves_played == 0 {
             if aborted {
-                return SearchResult { 
-                    score: 0, 
-                    best_move: ForwardMove::NULL_MOVE, 
-                    was_aborted: true 
+                return SearchResult {
+                    score: 0,
+                    best_move: ForwardMove::NULL_MOVE,
+                    was_aborted: true,
                 };
             }
 
             if king_in_check {
                 let terminal_score = -MATE_VALUE + ply;
-                
+
                 self.transposition_table.store(
-                    hash, terminal_score,
-                    Q_DEPTH_MARKER, ply, self.age,
-                    ForwardMove::NULL_MOVE, HashFlag::EXACT,
+                    hash,
+                    terminal_score,
+                    Q_DEPTH_MARKER,
+                    ply,
+                    self.age,
+                    ForwardMove::NULL_MOVE,
+                    HashFlag::EXACT,
                 );
 
-                return SearchResult { 
+                return SearchResult {
                     score: terminal_score,
-                    best_move: ForwardMove::NULL_MOVE, 
-                    was_aborted: false, 
+                    best_move: ForwardMove::NULL_MOVE,
+                    was_aborted: false,
                 };
             }
         }
 
         // Global halt catch before finalizing the Q-search node evaluation
         if aborted {
-            return SearchResult { 
-                score: 0, 
-                best_move: ForwardMove::NULL_MOVE, 
-                was_aborted: true 
+            return SearchResult {
+                score: 0,
+                best_move: ForwardMove::NULL_MOVE,
+                was_aborted: true,
             };
         }
 
@@ -1115,15 +1141,95 @@ impl SearchWorker {
         };
 
         self.transposition_table.store(
-            hash, best_score,
-            Q_DEPTH_MARKER, ply, self.age,
-            best_move, final_hash_flag,
+            hash,
+            best_score,
+            Q_DEPTH_MARKER,
+            ply,
+            self.age,
+            best_move,
+            final_hash_flag,
         );
 
-        SearchResult { 
-            score: best_score, 
+        SearchResult {
+            score: best_score,
             best_move,
             was_aborted: false,
         }
+    }
+
+    /// Pure capture/promotion tactical Q-search (zero SEE pruning) for training-label generation:
+    /// - When in check: initializes `best_score = -MATE_VALUE + (q_ply as i16)` and searches ALL legal evasions
+    /// - When not in check: stands pat at `material_eval()` and searches captures & promotions only
+    pub fn tactical_qsearch(&mut self, mut alpha: i16, beta: i16, q_ply: u8) -> i16 {
+        let king_in_check = self.chess_board.is_in_check();
+        let mut best_score;
+
+        // 1. Standing Pat (only valid when NOT in check)
+        if !king_in_check {
+            let static_eval = self.chess_board.material_eval();
+            best_score = static_eval;
+
+            if best_score >= beta {
+                return best_score;
+            }
+            if best_score > alpha {
+                alpha = best_score;
+            }
+        } else {
+            best_score = -MATE_VALUE + (q_ply as i16);
+        }
+
+        // Depth cap to prevent infinite check/sacrifice loops
+        if q_ply >= 10 {
+            return best_score;
+        }
+
+        // Generate all evasions when in check; captures & promotions only (`only_tactical = true`) otherwise
+        static EMPTY_KILLERS: [[ForwardMove; 2]; 128] = [[ForwardMove::NULL_MOVE; 2]; 128];
+        static EMPTY_HISTORY: [[[i16; 64]; 64]; 2] = [[[0; 64]; 64]; 2];
+
+        let mut moves = ArrayVec::<ForwardMove, 256>::new();
+        self.chess_board.generate_moves(
+            &mut moves,
+            ForwardMove::NULL_MOVE,
+            ForwardMove::NULL_MOVE,
+            q_ply as i16,
+            &EMPTY_KILLERS,
+            &EMPTY_HISTORY,
+            !king_in_check,
+        );
+
+        let mut legal_moves = 0u16;
+
+        for forward_move in moves.iter() {
+            // --- STATE COMMITMENT & LEGALITY FILTER ---
+            self.process_forward_move(*forward_move);
+            if self.chess_board.is_previous_player_king_in_check() {
+                self.process_backward_move();
+                continue;
+            }
+            legal_moves += 1;
+
+            // Zero SEE pruning: resolve every capture/promotion/evasion sequence cleanly
+            let score = -self.tactical_qsearch(-beta, -alpha, q_ply + 1);
+            self.process_backward_move();
+
+            if score > best_score {
+                best_score = score;
+            }
+            if score >= beta {
+                return best_score;
+            }
+            if score > alpha {
+                alpha = score;
+            }
+        }
+
+        // Checkmate detection when in check with zero legal evasions
+        if king_in_check && legal_moves == 0 {
+            return -MATE_VALUE + (q_ply as i16);
+        }
+
+        best_score
     }
 }
