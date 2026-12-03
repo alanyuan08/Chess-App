@@ -16,7 +16,7 @@
 
 The positions are filtered for Quiet Positions and the score is converted to a win percentage between [0 to 1] using a Sigmoid Function.
 
-The NNuE achieves an average of +/- 35 centipawns off stockfish for positions between -2.5 to 2.5 pawns.
+The NNuE achieves an average of +/- 35 centipawns off stockfish depth 26 eval for positions between +/- 300 centipawns.
   
 ## 1. Python Presentation & Validation Layer
 
