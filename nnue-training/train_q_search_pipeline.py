@@ -125,20 +125,13 @@ class L1Classifier(Model):
         self.concat = layers.Concatenate(name="perspective_multiplex")
         hidden_init = keras.initializers.HeNormal(seed=42)
 
-        # L1-Resident Head: 512 -> 16 -> 32 -> 1 (8,932 bytes / 8.72 KB int8 weights)
+        # Single L1-Resident Hidden Layer: 512 -> 16 -> 1 (8,280 bytes / 8.08 KB)
         self.dense2 = layers.Dense(
             16,
             activation=None,
             use_bias=True,
             kernel_initializer=hidden_init,
             name="l1_hidden_layer_1",
-        )
-        self.dense3 = layers.Dense(
-            32,
-            activation=None,
-            use_bias=True,
-            kernel_initializer=hidden_init,
-            name="l1_hidden_layer_2",
         )
         self.noisy_gate = layers.Dense(
             1,
@@ -170,17 +163,13 @@ class L1Classifier(Model):
         a_embed = self.embedding_layer(active_input) * a_mask
         p_embed = self.embedding_layer(passive_input) * p_mask
 
-        # Hard clip frozen accumulator to [0.0, 1.0]
         a_act = keras.ops.clip(keras.ops.sum(a_embed, axis=1), 0.0, self.scale_max)
         p_act = keras.ops.clip(keras.ops.sum(p_embed, axis=1), 0.0, self.scale_max)
 
         merged = self.concat([a_act, p_act])  # 512 features
-
-        # Clipped ReLU [0.0, 1.0] for exact 1:1 parity with Rust u8/i16 SIMD
         x2_act = keras.ops.clip(self.dense2(merged), 0.0, self.scale_max)
-        x3_act = keras.ops.clip(self.dense3(x2_act), 0.0, self.scale_max)
 
-        return self.noisy_gate(x3_act)  # Raw logits
+        return self.noisy_gate(x2_act)  # Raw logits
 
     def train_step(self, data):
         x, y = data
@@ -211,7 +200,7 @@ class L1Classifier(Model):
         results = {m.name: m.result() for m in self.metrics if m.name != "loss"}
         results["loss"] = loss
         return results
-
+    
 # --- Export L1-Resident Classifier Weights for Rust ---
 def export_l1_classifier_for_rust(model, file_path="l1_classifier.nnue"):
     with open(file_path, "wb") as f:
@@ -225,27 +214,17 @@ def export_l1_classifier_for_rust(model, file_path="l1_classifier.nnue"):
         f.write(w1_quant.tobytes())
         f.write(b1_quant.tobytes())
 
-        # 2. Hidden Layer 2 (16 -> 32)
+        # 2. Output Layer (16 -> 1)
         # Input: u8/i16 (scale 32) | Weights: i8 (scale 32) | Bias: i32 (scale 1024)
-        # Rust: Shift Right by 5 (>> 5) and clip to [0, 32]
-        layer2 = model.get_layer("l1_hidden_layer_2")
-        w2, b2 = layer2.get_weights()
+        # Rust: Raw i32 sum is (logit * 1024)
+        output_layer = model.get_layer("noisy_gate")
+        w2, b2 = output_layer.get_weights()
         w2_quant = np.ascontiguousarray(np.clip(np.round(w2.T * 32.0), -128, 127).astype(np.int8))
         b2_quant = np.round(b2 * 1024.0).astype(np.int32)
         f.write(w2_quant.tobytes())
         f.write(b2_quant.tobytes())
 
-        # 3. Output Layer (32 -> 1)
-        # Input: u8/i16 (scale 32) | Weights: i8 (scale 32) | Bias: i32 (scale 1024)
-        # Rust: Raw i32 sum is (logit * 1024). No final shift needed!
-        output_layer = model.get_layer("noisy_gate")
-        w3, b3 = output_layer.get_weights()
-        w3_quant = np.ascontiguousarray(np.clip(np.round(w3.T * 32.0), -128, 127).astype(np.int8))
-        b3_quant = np.round(b3 * 1024.0).astype(np.int32)
-        f.write(w3_quant.tobytes())
-        f.write(b3_quant.tobytes())
-
-    print(f"[SUCCESS] L1 Classifier (8,932 bytes / 8.72 KB) written to: {file_path}")
+    print(f"[SUCCESS] L1 Classifier (8,280 bytes / 8.08 KB) written to: {file_path}")
 
 class LogitRecall(keras.metrics.Recall):
     def __init__(self, threshold=0.5, name="recall", **kwargs):
