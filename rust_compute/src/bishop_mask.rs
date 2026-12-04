@@ -212,7 +212,8 @@ pub fn bishop_moves(
     player_index: usize, 
     opp_index: usize,
     moves: &mut ArrayVec::<ForwardMove, 256>,
-    only_tactical: bool
+    only_tactical: bool,
+    capture_history: &[[[i16; 6]; 64]; 12]
 )  {
     let mut bishop_bitboard = chess_board.bishops[player_index];
 
@@ -236,20 +237,28 @@ pub fn bishop_moves(
             }
         }
 
+        let attacker_idx = (player_index * 6) + (BoardPiece::WBISHOP.to_victim_type() as usize);
         let mut bishop_captures = bishop_attack_paths & chess_board.all_pieces[opp_index];
         while bishop_captures != 0 {
             let target = bishop_captures.trailing_zeros() as u8;
 
-            let victim_val = piece_value(chess_board.mailbox_piece(target));
+            let victim_piece = chess_board.mailbox_piece(target);
+            let victim_val = piece_value(victim_piece);
             let attacker_val: i16 = 300;
             let mvv_lva = (victim_val * 10) - attacker_val;
+
+            let cap_hist = capture_history[attacker_idx][target as usize]
+                [victim_piece.to_victim_type() as usize];
 
             // Evaluate the full exchange sequence on `target` starting with `bishop`
             let see_score = chess_board.see(bishop, target, attacker_val, victim_val);
 
-            // Good/equal captures (SEE >= 0) get +10_000; losing captures (SEE < 0) get -10_000
-            let tier_sign = ((see_score >= 0) as i16) * 2 - 1;
-            let pv_score = (tier_sign * 10_000) + mvv_lva;
+            // Shift SEE threshold by capture_history to rescue proven sacrifices across the SEE < 0 cliff
+            let effective_see = see_score + (cap_hist / 32);
+
+            // Good/equal captures (or history-rescued sacrifices) get +10_000; losing captures get -10_000
+            let tier_sign = ((effective_see >= 0) as i16) * 2 - 1;
+            let pv_score = (tier_sign * 10_000) + mvv_lva + (cap_hist / 4);
 
             moves.push(ForwardMove {
                 start_sq: bishop,

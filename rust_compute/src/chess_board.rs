@@ -391,6 +391,7 @@ impl ChessBoard {
         ply_idx: i16,
         killer_move_table: &[[ForwardMove; 2]; 128],
         butterfly_history: &[[[i16; 64]; 64]; 2],
+        capture_history: &[[[i16; 6]; 64]; 12],
         only_tactical: bool,
     ) {
         let player_index = self.player_index(self.active_player);
@@ -398,18 +399,18 @@ impl ChessBoard {
         let _opponent_attack_targets = self.compute_attack_targets(self.opponent_player());
 
         // Generate Moves
-        king_moves(self, player_index, opp_index, _opponent_attack_targets, gen_moves, only_tactical);
-        knight_moves(self, player_index, opp_index, gen_moves, only_tactical);
-        rook_moves(self, player_index, opp_index, gen_moves, only_tactical);
-        bishop_moves(self, player_index, opp_index, gen_moves, only_tactical);
-        queen_moves(self, player_index, opp_index, gen_moves, only_tactical);
+        king_moves(self, player_index, opp_index, _opponent_attack_targets, gen_moves, only_tactical, capture_history);
+        knight_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
+        rook_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
+        bishop_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
+        queen_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
 
         match self.active_player {
             Side::WHITE => {
-                white_pawn_moves(self, player_index, opp_index, gen_moves, only_tactical);
+                white_pawn_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
             }
             Side::BLACK => {
-                black_pawn_moves(self, player_index, opp_index, gen_moves, only_tactical);
+                black_pawn_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
             }
             Side::NONE => {}
         }

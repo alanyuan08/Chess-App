@@ -9,7 +9,8 @@ pub fn queen_moves(
     player_index: usize, 
     opp_index: usize,
     moves: &mut ArrayVec::<ForwardMove, 256>,
-    only_tactical: bool 
+    only_tactical: bool,
+    capture_history: &[[[i16; 6]; 64]; 12]
 )  {
 
     let mut queen_bitboard = chess_board.queens[player_index];
@@ -36,20 +37,26 @@ pub fn queen_moves(
             }
         }
 
+        let attacker_idx = (player_index * 6) + (BoardPiece::WQUEEN.to_victim_type() as usize);
         let mut queen_captures = total_attacks & chess_board.all_pieces[opp_index];
         while queen_captures != 0 {
             let target = queen_captures.trailing_zeros() as u8;
 
-            let victim_val = piece_value(chess_board.mailbox_piece(target));
+            let victim_piece = chess_board.mailbox_piece(target);
+            let victim_val = piece_value(victim_piece);
             let attacker_val: i16 = 900;
             let mvv_lva = (victim_val * 10) - attacker_val;
 
+            let cap_hist = capture_history[attacker_idx][target as usize]
+                [victim_piece.to_victim_type() as usize];
+
             // Evaluate the exchange sequence starting with the queen
             let see_score = chess_board.see(queen, target, attacker_val, victim_val);
+            let effective_see = see_score + (cap_hist / 32);
 
-            // Free pieces and QxQ get +10_000; defended minor/rook/pawn captures get -10_000
-            let tier_sign = ((see_score >= 0) as i16) * 2 - 1;
-            let pv_score = (tier_sign * 10_000) + mvv_lva;
+            // Free pieces, QxQ, and history-rescued queen sacrifices get +10_000; losing captures get -10_000
+            let tier_sign = ((effective_see >= 0) as i16) * 2 - 1;
+            let pv_score = (tier_sign * 10_000) + mvv_lva + (cap_hist / 4);
 
             moves.push(ForwardMove {
                 start_sq: queen,
