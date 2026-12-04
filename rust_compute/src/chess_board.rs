@@ -31,6 +31,7 @@ pub struct ChessBoard {
     zobrist_hash: u64,
     ply: usize,
     nnue_network: &'static NnueNetwork,
+    l1_classifier: &'static L1Classifier
 }
 
 pub const WHITE_KINGSIDE: u8 = 0b0001; // 1
@@ -42,7 +43,8 @@ impl ChessBoard {
     // A constructor-like associated function
     // [0] - White / [1] - Black
     pub fn new(
-        nnue_network: &'static NnueNetwork
+        nnue_network: &'static NnueNetwork,
+        l1_classifier: &'static L1Classifier
     ) -> Self {
         Self {
             pawns: [0, 0],
@@ -64,6 +66,7 @@ impl ChessBoard {
 
             ply: 0,
             nnue_network,
+            l1_classifier
         }
     }
 
@@ -867,6 +870,41 @@ impl ChessBoard {
 
         curr_frame.white.copy_from_slice(&prev_frame.white);
         curr_frame.black.copy_from_slice(&prev_frame.black);
+    }
+
+    /// Evaluates the 512 -> 16 -> 1 L1-resident tactical capture volatility gate.
+    /// `input` is the perspective-concatenated ClippedReLU accumulator [0..=128] (scale 128).
+    /// Returns the raw logit scaled by 1024 (`> 0` means P(noisy) > 0.50).
+    #[inline]
+    pub fn forward_logit(&self, buffer: &NnueInferenceBuffer) -> i32 {
+        let l2_inputs = &buffer.l2_inputs;
+        let l1_weights = &self.l1_classifier.l1_weights;
+        let l1_biases = &self.l1_classifier.l1_biases;
+
+        let mut hidden = [0i32; 16];
+
+        // Hidden Layer 1: 512 -> 16 (scale 128 * scale 32 = scale 4096 -> >> 7 -> scale 32)
+        for neuron in 0..16 {
+            let weights = &l1_weights[neuron];
+            let mut sum = l1_biases[neuron];
+
+            for i in 0..512 {
+                sum += (l2_inputs[i] as i32) * (weights[i] as i32);
+            }
+
+            // ClippedReLU [0.0, 1.0] quantized to [0, 32]
+            hidden[neuron] = (sum >> 7).clamp(0, 32);
+        }
+
+        // Output Layer: 16 -> 1 (scale 32 * scale 32 = scale 1024)
+        let output_weights = &self.l1_classifier.output_weights;
+        let mut logit = self.l1_classifier.output_bias;
+
+        for i in 0..16 {
+            logit += hidden[i] * (output_weights[i] as i32);
+        }
+
+        logit
     }
 
     // Create from Scratch

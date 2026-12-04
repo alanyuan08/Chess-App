@@ -44,12 +44,13 @@ impl SearchWorker {
     pub fn new(
         transposition_table: Arc<TranspositionTable>,
         nnue_network: &'static NnueNetwork,
+        l1_classifer: &'static L1Classifier,
         stop_signal: Arc<AtomicBool>,
         thread_id: usize,
     ) -> Self {
 
         let mut board_accumulator = AccumulatorHistory::default();
-        let mut chess_board = ChessBoard::new(nnue_network);
+        let mut chess_board = ChessBoard::new(nnue_network, l1_classifer);
         chess_board.init_board(&mut board_accumulator);
 
         Self {
@@ -85,25 +86,23 @@ impl SearchWorker {
         *entry += (clamped - (*entry as i32 * clamped.abs()) / MAX_HISTORY) as i16;
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn update_capture_history(
         &mut self,
         depth: i32,
-        winning_capture: Option<(usize, usize, usize)>,
+        (piece, to_sq, victim_type): (usize, usize, usize),
         failed_captures: &[(usize, usize, usize)],
     ) {
         let bonus = (300 * depth - 250).min(1500);
 
-        if let Some((piece, to_sq, victim_type)) = winning_capture {
-            Self::add_history_gravity(
-                &mut self.capture_history[piece][to_sq][victim_type],
-                bonus,
-            );
-        }
+        Self::add_history_gravity(
+            &mut self.capture_history[piece][to_sq][victim_type],
+            bonus,
+        );
 
-        for &(piece, to_sq, victim_type) in failed_captures {
+        for &(f_piece, f_to_sq, f_victim_type) in failed_captures {
             Self::add_history_gravity(
-                &mut self.capture_history[piece][to_sq][victim_type],
+                &mut self.capture_history[f_piece][f_to_sq][f_victim_type],
                 -bonus,
             );
         }
@@ -201,9 +200,9 @@ impl SearchWorker {
     #[inline(always)]
     fn get_aspiration_delta(score: i16) -> i16 {
         let abs_score = score.saturating_abs();
-        22 + ((abs_score > 100) as i16) * 12
-           + ((abs_score > 250) as i16) * 18
-           + ((abs_score > 450) as i16) * 28
+        16 + ((abs_score > 150) as i16) * 6
+        + ((abs_score > 300) as i16) * 16
+        + ((abs_score > 500) as i16) * 32
     }
     
     // Search Entry Point
@@ -482,6 +481,12 @@ impl SearchWorker {
         self.chess_board.evaluate(&self.board_accumulator, &mut self.thread_buffer)
     }
 
+    // L1-Resident Tactical Capture Volatility Gate (reuses `thread_buffer.l1_output` filled by `static_eval()`)
+    #[inline]
+    fn capture_volatility(&self) -> i32 {
+        self.chess_board.forward_logit(&self.thread_buffer)
+    }
+
     // Process Negamax
     // Transposition Table Summary
     // Exact -> Preivous Function call found a value between Alpha and Beta
@@ -593,11 +598,14 @@ impl SearchWorker {
         }
 
         let static_eval = self.static_eval();
+        let volatility_logit = self.capture_volatility(); 
 
-        // 4. Reverse Futility Pruning (Non-PV nodes, confidence-scaled linear margin)
+        // 4. Reverse Futility Pruning (Non-PV nodes, capture-settled & fortress-aware margin)
         let is_pv = beta - alpha > 1;
-        let is_high_confidence = static_eval.abs() <= 100;
+        let is_capture_quiet = volatility_logit <= 0;
+        let is_high_confidence = (static_eval.abs() <= 250) && is_capture_quiet;
         let hc = is_high_confidence as i16;
+        let extreme_score_pad = ((static_eval.abs() > 300) as i16) * 45;
         let max_rfp_depth = 3 + (hc as i8);
 
         if !is_pv
@@ -605,7 +613,12 @@ impl SearchWorker {
             && !king_in_check
             && beta.abs() < MATE_THRESHOLD
         {
-            let rfp_margin = ((65 - hc * 20) * depth as i16) + (40 - hc * 5);
+            // Add a small tactical pad when capture volatility is elevated (> +0.50 logit = +512)
+            let capture_volatility_pad = ((volatility_logit > 512) as i16) * 25;
+            let rfp_margin = ((65 - hc * 20) * depth as i16)
+                + (40 - hc * 5)
+                + extreme_score_pad
+                + capture_volatility_pad;
             
             if static_eval - rfp_margin >= beta {
                 let aborted = self.stop_signal.load(Ordering::Relaxed);
@@ -632,7 +645,6 @@ impl SearchWorker {
         }
 
         // 5. Pure Fail-Soft Null Move Pruning (Non-PV nodes only)
-        let is_pv = beta - alpha > 1;
         if !is_pv
             && allow_null
             && !king_in_check
@@ -641,9 +653,13 @@ impl SearchWorker {
             && self.chess_board.has_non_pawn_material_for_active_side()
             && beta.abs() < MATE_THRESHOLD
             && static_eval >= beta
+            // Skip NMP when capture volatility is very high (> +1.0 logit = +1024, P(noisy) > ~0.73)
+            // and static_eval isn't overwhelmingly above beta
+            && (volatility_logit <= 1024 || static_eval >= beta + 150)
         {
-            // Calculate reduction (ensure reduction accounts for the null-move ply)
-            let reduction = self.calculate_nmp_reduction(depth, static_eval, beta);
+            // Calculate reduction and dial back by 1 ply if capture tension is elevated (> +0.50 logit = +512)
+            let base_reduction = self.calculate_nmp_reduction(depth, static_eval, beta);
+            let reduction = base_reduction.saturating_sub((volatility_logit > 512) as i8);
             let next_depth = depth.saturating_sub(reduction).max(0);
 
             // Execute null move
@@ -713,14 +729,20 @@ impl SearchWorker {
         );
 
         // 6. Move Search Loop
-        let is_high_confidence = static_eval.abs() <= 100;
+        let is_capture_quiet = volatility_logit <= 0;
+        let is_capture_volatile = volatility_logit > 512; // > +0.50 logit (P(noisy) > ~0.62)
+        let is_high_confidence = (static_eval.abs() <= 250) && is_capture_quiet;
         let can_prune_safely = !is_pv & !king_in_check & (alpha.abs() < MATE_THRESHOLD - 256);
 
-        // Late Move Pruning (LMP): tighter limit when high-confidence & trailing alpha by > 60 cp
+        // Late Move Pruning (LMP):
+        // - Tighten when capture-settled, inside +/- 250 cp, and trailing alpha by > 50 cp
+        // - Widen by +2 moves when capture volatility is elevated so tactical prep moves survive
         let can_lmp = can_prune_safely & (depth <= 3);
         let depth_sq = depth * depth;
-        let tighten_lmp = (is_high_confidence & (static_eval + 65 < alpha)) as i8;
-        let lmp_limit = (3 + depth_sq) - tighten_lmp * (1 + (depth_sq + 1) / 2);
+        let tighten_lmp = (is_high_confidence & (static_eval + 50 < alpha)) as i8;
+        let lmp_limit = (3 + depth_sq)
+            - tighten_lmp * (1 + (depth_sq + 1) / 2)
+            + (is_capture_volatile as i8) * 2;
 
         let ply_idx = (ply as usize) & 127;
         let stm = self.chess_board.player_index(self.chess_board.active_player());
@@ -747,13 +769,13 @@ impl SearchWorker {
             let cap_tuple = if is_capture {
                 let mover = self.chess_board.mailbox_piece(forward_move.start_sq);
                 let victim = self.chess_board.mailbox_piece(forward_move.capture_sq);
-                Some((
+                (
                     mover.to_nnue_type() as usize,
                     forward_move.end_sq as usize,
                     victim.to_victim_type() as usize,
-                ))
+                )
             } else {
-                None
+                (0, 0, 0)
             };
 
             self.process_forward_move(*forward_move);
@@ -812,8 +834,11 @@ impl SearchWorker {
                 if lmr_eligibility {
                     search_depth = self.get_reduced_depth(depth, legal_moves_played, is_pv, is_killer);
 
-                    // Reduce 1 extra ply when NNUE is in its +/- 100 CP sweet spot and trailing alpha
-                    if is_high_confidence && !is_pv && static_eval + 50 < alpha && legal_moves_played > 6 {
+                    if is_capture_volatile {
+                        // Back off LMR by 1 ply on tactically volatile boards so quiet setup/defense moves get searched deeper
+                        search_depth = (search_depth + 1).min(next_depth);
+                    } else if is_high_confidence && !is_pv && static_eval + 50 < alpha && legal_moves_played > 6 {
+                        // Reduce 1 extra ply when capture-settled, inside +/- 250 CP sweet spot, and trailing alpha
                         search_depth = search_depth.saturating_sub(1).max(1);
                     }
                 }
@@ -912,10 +937,8 @@ impl SearchWorker {
                 failed_quiets[failed_quiet_count] = *forward_move;
                 failed_quiet_count += 1;
             } else if is_capture && failed_capture_count < failed_captures.len() {
-                if let Some(cap) = cap_tuple {
-                    failed_captures[failed_capture_count] = cap;
-                    failed_capture_count += 1;
-                }
+                failed_captures[failed_capture_count] = cap_tuple;
+                failed_capture_count += 1;
             }
         }
 

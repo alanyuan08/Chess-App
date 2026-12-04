@@ -47,12 +47,13 @@ pub const MAX_GAME_MOVES: usize = 256;
 
 // Model path
 pub const MODEL_PATH: &str = "nnue-training/nnue_weights.bin";
-
+pub const CLASSIFIER_MODEL_PATH: &str = "nnue-training/nnue_q_search_weights.bin";
 
 #[pyclass]
 pub struct ChessGame {
     _transposition_table: Arc<TranspositionTable>,
-    _nnue_network: &'static NnueNetwork, 
+    _nnue_network: &'static NnueNetwork,
+    _l1_classifier: &'static L1Classifier,
 
     worker_channels: Vec<Sender<SearchCommand>>, 
     search_result_channel: Receiver<WorkerSearchResult>,
@@ -69,23 +70,30 @@ impl ChessGame {
         let network_box = NnueNetwork::load_from_file(MODEL_PATH)
             .expect("Catastrophic Initializer Failure: Could not load NNUE model file matrices");
 
-        // 2. Leak the Box memory to acquire an immutable reference for all search threads
+        // Leak the Box memory to acquire an immutable reference for all search threads
         let _nnue_network: &'static NnueNetwork = Box::leak(network_box);    
+
+        // 2.  Stream the 8.08KB L1 volatility classifier onto the heap and leak for 'static thread sharing
+        let classifier_box = L1Classifier::load_from_file(CLASSIFIER_MODEL_PATH)
+            .expect("Catastrophic Initializer Failure: Could not load L1Classifier model file");
+
+        // Leak the Box memory to acquire an immutable reference for all search threads
+        let _l1_classifier: &'static L1Classifier = Box::leak(classifier_box);
 
         // 3. Transposition Tables
         let _transposition_table = Arc::new(TranspositionTable::new(CACHE_SIZE));
 
-        // 3. Create a Fleet of Workers to maintain in between
+        // 4. Create a Fleet of Workers to maintain in between
         let mut worker_channels = Vec::with_capacity(NUM_THREADS);
         let stop_signal = Arc::new(AtomicBool::new(false));
 
-        // 4. Search Age
+        // 5. Search Age
         let search_age = Arc::new(AtomicUsize::new(0));
 
-        // 5. Main Thread Receiver
+        // 6. Main Thread Receiver
         let (main_sender, main_reciever) = unbounded::<WorkerSearchResult>(); 
 
-        // 6. Create Worker Threads
+        // 7. Create Worker Threads
         for thread_id in 0..NUM_THREADS {
             // Create Worker Sender / Reciever
             let (worker_sender, worker_reciever) = unbounded::<SearchCommand>();
@@ -102,7 +110,7 @@ impl ChessGame {
 
             thread::spawn(move || {
                 let mut search_worker = SearchWorker::new(
-                    tt_arc, _nnue_network, stop_signal_clone, thread_id);
+                    tt_arc, _nnue_network, _l1_classifier, stop_signal_clone, thread_id);
 
                 // Worker Thread Execution
                 while let Ok(command) = worker_reciever.recv() {
@@ -126,6 +134,7 @@ impl ChessGame {
         Self {
             _transposition_table,
             _nnue_network,
+            _l1_classifier,
 
             worker_channels,
             search_result_channel: main_reciever,

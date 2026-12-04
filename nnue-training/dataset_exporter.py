@@ -370,10 +370,13 @@ def run_parquet_cleaning_pass(
         NNUE_MODEL_PATH = os.path.abspath(
             os.path.join(SCRIPT_DIR, "..", "nnue-training", "nnue_weights.bin")
         )
+        L1_CLASSIFER_PATH = os.path.abspath(
+            os.path.join(SCRIPT_DIR, "..", "nnue-training", "nnue_q_search_weights.bin")
+        )
 
         # Inside run_parquet_cleaning_pass:
-        unsafe_flags = rust_compute.is_unsafe_batch(
-            candidate_fens, NNUE_MODEL_PATH
+        unsafe_flags = rust_compute.compute_volatility_batch(
+            candidate_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH
         )
 
         # 5. Perspective Feature Generation & Shard Batching
