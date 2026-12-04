@@ -169,8 +169,12 @@ impl BoardPiece {
     /// Panic-free optimization since we filter out NONE at call sites.
     #[inline(always)]
     pub fn to_nnue_type(self) -> u8 {
-        debug_assert!(self != BoardPiece::NONE);
         (self as u8) - 1
+    }
+
+    #[inline(always)]
+    pub fn to_victim_type(self) -> u8 {
+        self.to_nnue_type() % 6
     }
 }
 

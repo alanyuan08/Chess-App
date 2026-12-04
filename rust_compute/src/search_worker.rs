@@ -29,6 +29,8 @@ pub struct SearchWorker  {
 
     killer_move_table: [[ForwardMove; 2]; 128],
     butterfly_history: [[[i16; 64]; 64]; 2],
+
+    capture_history: [[[i16; 6]; 64]; 12],
     thread_id: usize,
 
     thread_buffer: NnueInferenceBuffer,
@@ -65,6 +67,8 @@ impl SearchWorker {
 
             killer_move_table: [[ForwardMove::NULL_MOVE; 2]; 128],
             butterfly_history: [[[0; 64]; 64]; 2],
+
+            capture_history: [[[0; 6]; 64]; 12],
             thread_id,
 
             thread_buffer: NnueInferenceBuffer::default(),
@@ -75,12 +79,42 @@ impl SearchWorker {
         }
     }
 
+    #[inline(always)]
+    fn add_history_gravity(entry: &mut i16, bonus: i32) {
+        let clamped = bonus.clamp(-MAX_HISTORY, MAX_HISTORY);
+        *entry += (clamped - (*entry as i32 * clamped.abs()) / MAX_HISTORY) as i16;
+    }
+
+    #[inline(always)]
+    pub fn update_capture_history(
+        &mut self,
+        depth: i32,
+        winning_capture: Option<(usize, usize, usize)>,
+        failed_captures: &[(usize, usize, usize)],
+    ) {
+        let bonus = (300 * depth - 250).min(1500);
+
+        if let Some((piece, to_sq, victim_type)) = winning_capture {
+            Self::add_history_gravity(
+                &mut self.capture_history[piece][to_sq][victim_type],
+                bonus,
+            );
+        }
+
+        for &(piece, to_sq, victim_type) in failed_captures {
+            Self::add_history_gravity(
+                &mut self.capture_history[piece][to_sq][victim_type],
+                -bonus,
+            );
+        }
+    }
+
     /// Call on `ucinewgame` (or fresh FEN setup) to reset quiet move statistics.
     pub fn clear_butterfly_history(&mut self) {
         self.butterfly_history = [[[0; 64]; 64]; 2];
     }
 
-    /// Call once at the start of `root_search` (each turn) to retain useful patterns while decaying stale ones.
+    #[inline]
     pub fn age_butterfly_history(&mut self) {
         for side in 0..2 {
             for from in 0..64 {
@@ -91,6 +125,17 @@ impl SearchWorker {
         }
     }
 
+    #[inline]
+    fn age_capture_history(&mut self) {
+        for piece in self.capture_history.iter_mut() {
+            for sq in piece.iter_mut() {
+                for victim in sq.iter_mut() {
+                    *victim >>= 1;
+                }
+            }
+        }
+    }
+    
     /// Gravity formula: adds `bonus` while smoothly clamping entries within [-350, 350]
     /// so quiet history never outranks Killer Moves (K0 = 500, K1 = 400).
     #[inline(always)]
@@ -168,6 +213,7 @@ impl SearchWorker {
 
         // Age butterfly history once per turn so useful patterns persist while stale ones decay
         self.age_butterfly_history();
+        self.age_capture_history();
 
         let mut best_move_overall: ForwardMove = ForwardMove::NULL_MOVE;
         let mut depth = 1;
@@ -662,6 +708,7 @@ impl SearchWorker {
             ply,
             &self.killer_move_table,
             &self.butterfly_history,
+            &self.capture_history,
             false,
         );
 
@@ -681,6 +728,8 @@ impl SearchWorker {
         // Track searched legal quiet moves so they receive malus if a later quiet move fails high
         let mut failed_quiets = [ForwardMove::NULL_MOVE; 64];
         let mut failed_quiet_count = 0;
+        let mut failed_captures = [(0usize, 0usize, 0usize); 32];
+        let mut failed_capture_count = 0;
 
         for forward_move in &gen_moves {
             let is_capture = matches!(forward_move.move_type, MoveFlag::CAPTURE | MoveFlag::ENPASSANT);
@@ -694,6 +743,18 @@ impl SearchWorker {
             let is_quiet = !is_capture && !is_promotion;
             let is_killer = *forward_move == self.killer_move_table[ply_idx][0]
                 || *forward_move == self.killer_move_table[ply_idx][1];
+
+            let cap_tuple = if is_capture {
+                let mover = self.chess_board.mailbox_piece(forward_move.start_sq);
+                let victim = self.chess_board.mailbox_piece(forward_move.capture_sq);
+                Some((
+                    mover.to_nnue_type() as usize,
+                    forward_move.end_sq as usize,
+                    victim.to_victim_type() as usize,
+                ))
+            } else {
+                None
+            };
 
             self.process_forward_move(*forward_move);
 
@@ -832,15 +893,29 @@ impl SearchWorker {
                                 &failed_quiets[..failed_quiet_count],
                             );
                         }
+
+                        if is_capture {
+                            self.update_capture_history(
+                                depth as i32,
+                                cap_tuple,
+                                &failed_captures[..failed_capture_count],
+                            );
+                        }
+
                         break;
                     }
                 }
             }
 
-            // Record searched legal quiet move for potential malus if a later quiet move causes a cutoff
-            if is_quiet && failed_quiet_count < 64 {
+            // Track failed moves for history malus on subsequent beta-cutoffs
+            if is_quiet && failed_quiet_count < failed_quiets.len() {
                 failed_quiets[failed_quiet_count] = *forward_move;
                 failed_quiet_count += 1;
+            } else if is_capture && failed_capture_count < failed_captures.len() {
+                if let Some(cap) = cap_tuple {
+                    failed_captures[failed_capture_count] = cap;
+                    failed_capture_count += 1;
+                }
             }
         }
 
@@ -1041,6 +1116,7 @@ impl SearchWorker {
             ply,
             &self.killer_move_table,
             &self.butterfly_history,
+            &self.capture_history,
             only_tactical,
         );
 
@@ -1187,6 +1263,7 @@ impl SearchWorker {
         // Generate all evasions when in check; captures & promotions only (`only_tactical = true`) otherwise
         static EMPTY_KILLERS: [[ForwardMove; 2]; 128] = [[ForwardMove::NULL_MOVE; 2]; 128];
         static EMPTY_HISTORY: [[[i16; 64]; 64]; 2] = [[[0; 64]; 64]; 2];
+        static EMPTY_CAPTURE_HISTORY: [[[i16; 6]; 64]; 12] = [[[0; 6]; 64]; 12];
 
         let mut moves = ArrayVec::<ForwardMove, 256>::new();
         self.chess_board.generate_moves(
@@ -1196,6 +1273,7 @@ impl SearchWorker {
             q_ply as i16,
             &EMPTY_KILLERS,
             &EMPTY_HISTORY,
+            &EMPTY_CAPTURE_HISTORY,
             !king_in_check,
         );
 

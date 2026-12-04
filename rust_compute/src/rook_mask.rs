@@ -237,7 +237,8 @@ pub fn rook_moves(
     player_index: usize, 
     opp_index: usize,
     moves: &mut ArrayVec::<ForwardMove, 256>,
-    only_tactical: bool
+    only_tactical: bool,
+    capture_history: &[[[i16; 6]; 64]; 12]
 )  {
 
     let mut rook_bitboard = chess_board.rooks[player_index];
@@ -262,20 +263,26 @@ pub fn rook_moves(
             }
         }
 
+        let attacker_idx = (player_index * 6) + (BoardPiece::WROOK.to_victim_type() as usize);
         let mut rook_captures = rook_attack_paths & chess_board.all_pieces[opp_index];
         while rook_captures != 0 {
             let target = rook_captures.trailing_zeros() as u8;
 
-            let victim_val = piece_value(chess_board.mailbox_piece(target));
+            let victim_piece = chess_board.mailbox_piece(target);
+            let victim_val = piece_value(victim_piece);
             let attacker_val: i16 = 500;
             let mvv_lva = (victim_val * 10) - attacker_val;
 
+            let cap_hist = capture_history[attacker_idx][target as usize]
+                [victim_piece.to_victim_type() as usize];
+
             // Evaluate the exchange sequence starting with the rook
             let see_score = chess_board.see(rook, target, attacker_val, victim_val);
+            let effective_see = see_score + (cap_hist / 32);
 
-            // Good/equal captures (SEE >= 0) -> +10_000; losing captures (SEE < 0) -> -10_000
-            let tier_sign = ((see_score >= 0) as i16) * 2 - 1;
-            let pv_score = (tier_sign * 10_000) + mvv_lva;
+            // Good/equal captures (or history-rescued exchange sacrifices) -> +10_000; losing captures -> -10_000
+            let tier_sign = ((effective_see >= 0) as i16) * 2 - 1;
+            let pv_score = (tier_sign * 10_000) + mvv_lva + (cap_hist / 4);
 
             moves.push(ForwardMove {
                 start_sq: rook,

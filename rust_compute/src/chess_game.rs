@@ -31,6 +31,9 @@ pub const MATE_VALUE: i16 = 30000;
 
 pub const MATE_THRESHOLD: i16 = MATE_VALUE - ((MAX_DEPTH * 2) as i16);
 
+// Capture History Max
+pub const MAX_HISTORY: i32 = 16_384;
+
 // This is tuned for the Mac M4 Pro Chip
 // Thread Count is set to the number of Performance Cores to avoid 
 // Heterogeneous Thread Migration between Performance and Efficiency
@@ -44,6 +47,7 @@ pub const MAX_GAME_MOVES: usize = 256;
 
 // Model path
 pub const MODEL_PATH: &str = "nnue-training/nnue_weights.bin";
+
 
 #[pyclass]
 pub struct ChessGame {

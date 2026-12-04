@@ -72,17 +72,16 @@ pub fn white_pawn_moves(
     player_index: usize, 
     opp_index: usize,
     moves: &mut ArrayVec::<ForwardMove, 256>,
-    only_tactical: bool
+    only_tactical: bool,
+    capture_history: &[[[i16; 6]; 64]; 12]
 )  {
 
     let white_pawns = chess_board.pawns[player_index];
     let black_pieces = chess_board.all_pieces[opp_index];
     let occupancy = chess_board.occupied;
-    let en_passant_board: u64 = if chess_board.en_passant() == 64 {
-        0
-    } else {
-        1 << chess_board.en_passant()
-    };
+
+    let ep = chess_board.en_passant();
+    let en_passant_board: u64 = ((ep < 64) as u64) << (ep & 63);
 
     if !only_tactical {
         // --- Aggregating Single Pushes (No Promotion) ---
@@ -163,12 +162,18 @@ pub fn white_pawn_moves(
     let left_captures = (white_pawns << 7) & NOT_H_FILE & black_pieces;
     let right_captures = (white_pawns << 9) & NOT_A_FILE & black_pieces;
 
+    let attacker_idx = BoardPiece::WPAWN.to_nnue_type() as usize; // 0
+
     let mut left_capture_no_promotion = left_captures & !RANK_8;
     while left_capture_no_promotion != 0 {
         let target = left_capture_no_promotion.trailing_zeros() as u8;
 
-        let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-        let pv_score = 10_000 + (captured_piece_val * 10) - 100; 
+        let victim_piece = chess_board.mailbox_piece(target);
+        let captured_piece_val = piece_value(victim_piece);
+        let cap_hist = capture_history[attacker_idx][target as usize]
+            [victim_piece.to_victim_type() as usize];
+
+        let pv_score = 10_000 + (captured_piece_val * 10) - 100 + (cap_hist / 4);
 
         moves.push(
             ForwardMove { 
@@ -186,8 +191,12 @@ pub fn white_pawn_moves(
     while right_capture_no_promotion != 0 {
         let target = right_capture_no_promotion.trailing_zeros() as u8;
 
-        let victim_val = piece_value(chess_board.mailbox_piece(target));
-        let pv_score = 10_000 + (victim_val * 10) - 100;
+        let victim_piece = chess_board.mailbox_piece(target);
+        let victim_val = piece_value(victim_piece);
+        let cap_hist = capture_history[attacker_idx][target as usize]
+            [victim_piece.to_victim_type() as usize];
+
+        let pv_score = 10_000 + (victim_val * 10) - 100 + (cap_hist / 4);
 
         moves.push(
             ForwardMove { 
@@ -281,16 +290,21 @@ pub fn white_pawn_moves(
     // --- Aggregating En Passant
     // NOTE - move_piece is the heaviest operation, start_sq / end_sq should be the 
     // start / end location of the pawn being moved 
+    let pawn_victim_idx = BoardPiece::WPAWN.to_victim_type() as usize;
+
     let mut left_attackers = (en_passant_board >> 9) & NOT_H_FILE & white_pawns;
     while left_attackers != 0 {
         let from = left_attackers.trailing_zeros() as u8;
+        let end_sq = from + 9;
+        let cap_hist = capture_history[attacker_idx][end_sq as usize][pawn_victim_idx];
+
         moves.push(
             ForwardMove { 
                 start_sq: from, 
-                end_sq: from + 9, 
+                end_sq, 
                 capture_sq: from + 1, 
                 move_type: MoveFlag::ENPASSANT, 
-                pv_score: EN_PASSANT_PV_SCORE 
+                pv_score: EN_PASSANT_PV_SCORE + (cap_hist / 4),
             }
         );
         left_attackers &= left_attackers - 1;
@@ -299,13 +313,16 @@ pub fn white_pawn_moves(
     let mut right_attackers = (en_passant_board >> 7) & NOT_A_FILE & white_pawns;
     while right_attackers != 0 {
         let from = right_attackers.trailing_zeros() as u8;
+        let end_sq = from + 7;
+        let cap_hist = capture_history[attacker_idx][end_sq as usize][pawn_victim_idx];
+
         moves.push(
             ForwardMove { 
                 start_sq: from, 
-                end_sq: from + 7, 
+                end_sq, 
                 capture_sq: from - 1,
                 move_type: MoveFlag::ENPASSANT, 
-                pv_score: EN_PASSANT_PV_SCORE 
+                pv_score: EN_PASSANT_PV_SCORE + (cap_hist / 4),
             }
         );
         right_attackers &= right_attackers - 1;
@@ -317,17 +334,16 @@ pub fn black_pawn_moves(
     player_index: usize, 
     opp_index: usize,
     moves: &mut ArrayVec::<ForwardMove, 256>,
-    only_tactical: bool
+    only_tactical: bool,
+    capture_history: &[[[i16; 6]; 64]; 12]
 )  {
 
     let black_pawns = chess_board.pawns[player_index];
     let white_pieces = chess_board.all_pieces[opp_index];
     let occupancy = chess_board.occupied;
-    let en_passant_board: u64 = if chess_board.en_passant() == 64 {
-        0
-    } else {
-        1 << chess_board.en_passant()
-    };
+
+    let ep = chess_board.en_passant();
+    let en_passant_board: u64 = ((ep < 64) as u64) << (ep & 63);
 
     if !only_tactical {
         // --- Aggregating Single Pushes (No Promotion) ---
@@ -408,12 +424,17 @@ pub fn black_pawn_moves(
     let left_captures = (black_pawns >> 9) & NOT_H_FILE & white_pieces;
     let right_captures = (black_pawns >> 7) & NOT_A_FILE & white_pieces;
 
+    let attacker_idx = BoardPiece::BPAWN.to_nnue_type() as usize;
     let mut left_capture_no_promotion = left_captures & !RANK_1;
     while left_capture_no_promotion != 0 {
         let target = left_capture_no_promotion.trailing_zeros() as u8;
 
-        let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-        let pv_score = 10_000 + (captured_piece_val * 10) - 100;
+        let victim_piece = chess_board.mailbox_piece(target);
+        let captured_piece_val = piece_value(victim_piece);
+        let cap_hist = capture_history[attacker_idx][target as usize]
+            [victim_piece.to_victim_type() as usize];
+
+        let pv_score = 10_000 + (captured_piece_val * 10) - 100 + (cap_hist / 4);
 
         moves.push(
             ForwardMove { 
@@ -431,8 +452,12 @@ pub fn black_pawn_moves(
     while right_capture_no_promotion != 0 {
         let target = right_capture_no_promotion.trailing_zeros() as u8;
 
-        let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-        let pv_score = 10_000 + (captured_piece_val * 10) - 100; 
+        let victim_piece = chess_board.mailbox_piece(target);
+        let captured_piece_val = piece_value(victim_piece);
+        let cap_hist = capture_history[attacker_idx][target as usize]
+            [victim_piece.to_victim_type() as usize];
+
+        let pv_score = 10_000 + (captured_piece_val * 10) - 100 + (cap_hist / 4);
 
         moves.push(
             ForwardMove { 
@@ -526,17 +551,20 @@ pub fn black_pawn_moves(
     }
 
     // --- Aggregating En Passant
+    let pawn_victim_idx = BoardPiece::WPAWN.to_victim_type() as usize;
     let mut left_attackers = (en_passant_board << 7) & NOT_H_FILE & black_pawns;
     while left_attackers != 0 {
         let from = left_attackers.trailing_zeros() as u8;
+        let end_sq = from - 7;
+        let cap_hist = capture_history[attacker_idx][end_sq as usize][pawn_victim_idx];
 
         moves.push(
             ForwardMove { 
                 start_sq: from, 
-                end_sq: from - 7, 
+                end_sq, 
                 capture_sq: from + 1,
                 move_type: MoveFlag::ENPASSANT, 
-                pv_score: EN_PASSANT_PV_SCORE  
+                pv_score: EN_PASSANT_PV_SCORE + (cap_hist / 4),
             }
         );
         left_attackers &= left_attackers - 1;
@@ -545,14 +573,16 @@ pub fn black_pawn_moves(
     let mut right_attackers = (en_passant_board << 9) & NOT_A_FILE & black_pawns;
     while right_attackers != 0 {
         let from = right_attackers.trailing_zeros() as u8;
+        let end_sq = from - 9;
+        let cap_hist = capture_history[attacker_idx][end_sq as usize][pawn_victim_idx];
 
         moves.push(
             ForwardMove { 
                 start_sq: from, 
-                end_sq: from - 9, 
+                end_sq, 
                 capture_sq: from - 1,
                 move_type: MoveFlag::ENPASSANT, 
-                pv_score: EN_PASSANT_PV_SCORE   
+                pv_score: EN_PASSANT_PV_SCORE + (cap_hist / 4),
             }
         );
         right_attackers &= right_attackers - 1;

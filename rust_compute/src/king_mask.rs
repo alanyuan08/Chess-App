@@ -69,7 +69,8 @@ pub fn king_moves(
     opp_index: usize,
     opponent_attacks: u64, 
     moves: &mut ArrayVec::<ForwardMove, 256>, 
-    only_tactical: bool
+    only_tactical: bool,
+    capture_history: &[[[i16; 6]; 64]; 12]
 )  {
 
     let mut king_bitboard = chess_board.kings[player_index];
@@ -159,13 +160,18 @@ pub fn king_moves(
             }
         }
 
+        let attacker_idx = (player_index * 6) + (BoardPiece::WKING.to_victim_type() as usize);
         let mut king_captures = king_safe_squares & chess_board.all_pieces[opp_index];
         while king_captures != 0 {
             let target = king_captures.trailing_zeros() as u8;
 
-            let victim_val = piece_value(chess_board.mailbox_piece(target));
+            let victim_piece = chess_board.mailbox_piece(target);
+            let victim_val = piece_value(victim_piece);
+            let cap_hist = capture_history[attacker_idx][target as usize]
+                [victim_piece.to_victim_type() as usize];
+
             // All legal king captures are safe (undefended)
-            let pv_score: i16 = 10_000 + (victim_val * 10);
+            let pv_score: i16 = 10_000 + (victim_val * 10) + (cap_hist / 4);
 
             moves.push(ForwardMove {
                 start_sq: king,
