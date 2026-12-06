@@ -24,7 +24,7 @@ pub const MAX_DEPTH: i8 = 35;
 
 // The other threads the single every 2048 executions
 pub const SEARCH_TIME_LIMIT: u64 = 10;
-pub const MAX_Q_PLY: i16 = 16;
+pub const MAX_Q_PLY: i16 = 12;
 
 pub const INFINITY: i16 = 32000;
 pub const MATE_VALUE: i16 = 30000;
@@ -40,7 +40,7 @@ pub const MAX_HISTORY: i32 = 16_384;
 pub const NUM_THREADS: usize = 8;
 
 // Condon-Thompson Bucket Transposition Table
-pub const CACHE_SIZE: usize = 512;
+pub const CACHE_SIZE: usize = 256;
 
 // Max Game Moves
 pub const MAX_GAME_MOVES: usize = 256;
