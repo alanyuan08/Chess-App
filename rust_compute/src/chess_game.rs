@@ -23,7 +23,6 @@ pub const MAX_DEPTH: i8 = 35;
 // termination signal to the other threads.
 
 // The other threads the single every 2048 executions
-pub const SEARCH_TIME_LIMIT: u64 = 10;
 pub const MAX_Q_PLY: i16 = 12;
 
 pub const INFINITY: i16 = 32000;
@@ -34,20 +33,26 @@ pub const MATE_THRESHOLD: i16 = MATE_VALUE - ((MAX_DEPTH * 2) as i16);
 // Capture History Max
 pub const MAX_HISTORY: i32 = 16_384;
 
-// This is tuned for the Mac M4 Pro Chip
-// Thread Count is set to the number of Performance Cores to avoid 
-// Heterogeneous Thread Migration between Performance and Efficiency
-pub const NUM_THREADS: usize = 8;
-
-// Condon-Thompson Bucket Transposition Table
-pub const CACHE_SIZE: usize = 256;
-
 // Max Game Moves
 pub const MAX_GAME_MOVES: usize = 256;
 
 // Model path
 pub const MODEL_PATH: &str = "nnue-training/nnue_weights.bin";
 pub const CLASSIFIER_MODEL_PATH: &str = "nnue-training/nnue_q_search_weights.bin";
+
+pub fn recommended_cache_mb(threads: usize, time_limit_secs: u64) -> usize {
+    const MIN_CACHE_MB: usize = 16;
+    const MAX_CACHE_MB: usize = 1024;
+
+    // ~16 MB per thread per second of search time
+    let raw_mb = threads * time_limit_secs as usize * 16;
+
+    // Clamp between 16 MB and 1024 MB
+    let clamped = raw_mb.clamp(MIN_CACHE_MB, MAX_CACHE_MB);
+
+    // Snap to the next power of 2 (since MAX_CACHE_MB is 1024, this will never exceed 1024)
+    clamped.next_power_of_two()
+}
 
 #[pyclass]
 pub struct ChessGame {
@@ -60,12 +65,20 @@ pub struct ChessGame {
 
     stop_signal: Arc<AtomicBool>, 
     search_age: Arc<AtomicUsize>, 
+
+    thread_count: usize,
+    search_time_limit: u64,
 }
 
 #[pymethods]
 impl ChessGame {
     #[new]
-    fn new() -> Self {
+    #[pyo3(signature = (thread_count = 1, search_time_limit = 10))]
+    fn new(thread_count: usize, search_time_limit: u64) -> Self {
+        let thread_count = thread_count.max(1);
+        let search_time_limit = search_time_limit.max(1);
+        let cache_mb = recommended_cache_mb(thread_count, search_time_limit);
+
         // 1. Safely stream the 25MB packed matrix from disk straight onto the heap
         let network_box = NnueNetwork::load_from_file(MODEL_PATH)
             .expect("Catastrophic Initializer Failure: Could not load NNUE model file matrices");
@@ -81,10 +94,10 @@ impl ChessGame {
         let _l1_classifier: &'static L1Classifier = Box::leak(classifier_box);
 
         // 3. Transposition Tables
-        let _transposition_table = Arc::new(TranspositionTable::new(CACHE_SIZE));
+        let _transposition_table = Arc::new(TranspositionTable::new(cache_mb));
 
         // 4. Create a Fleet of Workers to maintain in between
-        let mut worker_channels = Vec::with_capacity(NUM_THREADS);
+        let mut worker_channels = Vec::with_capacity(thread_count);
         let stop_signal = Arc::new(AtomicBool::new(false));
 
         // 5. Search Age
@@ -94,7 +107,7 @@ impl ChessGame {
         let (main_sender, main_reciever) = unbounded::<WorkerSearchResult>(); 
 
         // 7. Create Worker Threads
-        for thread_id in 0..NUM_THREADS {
+        for thread_id in 0..thread_count {
             // Create Worker Sender / Reciever
             let (worker_sender, worker_reciever) = unbounded::<SearchCommand>();
             worker_channels.push(worker_sender);
@@ -140,9 +153,12 @@ impl ChessGame {
             search_result_channel: main_reciever,
             stop_signal,
             search_age,
+
+            thread_count,
+            search_time_limit
         }
     }
-
+    
     // Update Workers
     pub fn update_workers<'py>(
         &self,
@@ -179,9 +195,10 @@ impl ChessGame {
         // 3. Initiate SEARCH_TIME_LIMIT second safety timer worker 
         let stop_signal_clone = Arc::clone(&self.stop_signal); 
         let search_age_clone = Arc::clone(&self.search_age); 
+        let search_limit = self.search_time_limit;
         
         thread::spawn(move || {
-            thread::sleep(Duration::from_secs(SEARCH_TIME_LIMIT));
+            thread::sleep(Duration::from_secs(search_limit));
 
             let live_engine_age = search_age_clone.load(Ordering::Relaxed);
 
@@ -192,7 +209,7 @@ impl ChessGame {
 
         // 4. Wait for all Threads to exit
         let mut best_move = String::new();
-        for _ in 0..NUM_THREADS {
+        for _ in 0..self.thread_count {
             match self.search_result_channel.recv() {
                 Ok(result) => {
                     total_nodes_processed += result.nodes_processed;

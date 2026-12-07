@@ -28,7 +28,7 @@ class ChessGameModel():
         self.currOpeningMove = openingHandBook
 
         # Rust Chess Engine
-        self.game_engine = rust_compute.ChessGame()
+        self.game_engine = rust_compute.ChessGame(8, 10)
     
     # Move Piece
     def movePiece(self, cmd: MoveCommand):
