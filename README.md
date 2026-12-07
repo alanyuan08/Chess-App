@@ -16,7 +16,7 @@
 
 The positions are filtered for Quiet Positions and the score is converted to a win percentage between [0 to 1] using a Sigmoid Function.
 
-The NNuE achieves an average of +/- 35 centipawns off stockfish for positions between -2.5 to 2.5 pawns.
+The NNuE achieves an average of +/- 35 centipawns off stockfish depth 26 eval for positions between +/- 300 centipawns.
   
 ## 1. Python Presentation & Validation Layer
 
@@ -102,7 +102,7 @@ The network is trained using a three-stage optimization and data-filtering strat
 
 ## 6. Playing Level
 
-The Chess AI has been tested against ELO 3200+ Chess.com bots - These bots are inflated and used primarily as a smoke test. 
+The Chess AI has been tested against ELO 3200+ Chess.com bots - Both the Chess.com and AlanBot engines are capped at 1.5 second evaluation time in a blitz setting as a smoke test. 
 
 - [WIN - ELO 3200 Bot](https://www.chess.com/analysis/game/computer/1617707258/analysis)
 - [WIN - ELO 3200 Bot](https://www.chess.com/analysis/game/computer/1978599994/analysis)

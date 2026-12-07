@@ -9,6 +9,12 @@ from appEnums import Player, GameState, MoveCommandType
 # Multi Process
 import rust_compute
 
+# This is tuned for the Mac M4 Pro Chip
+# Thread Count is set to the number of Performance Cores to avoid 
+# Heterogeneous Thread Migration between Performance and Efficiency
+THREAD_COUNT = 8
+GAME_TIME = 10
+
 # Controller 
 class ChessGameModel():
     def __init__(self, humanPlayers: list[Player], chessBoard: list[list[ChessBoardModel]], 
@@ -28,7 +34,7 @@ class ChessGameModel():
         self.currOpeningMove = openingHandBook
 
         # Rust Chess Engine
-        self.game_engine = rust_compute.ChessGame(8, 10)
+        self.game_engine = rust_compute.ChessGame(THREAD_COUNT, GAME_TIME)
     
     # Move Piece
     def movePiece(self, cmd: MoveCommand):
