@@ -193,10 +193,10 @@ impl SearchWorker {
     fn get_aspiration_delta(score: i16, root_volatility_logit: i32) -> i16 {
         let abs_score = score.saturating_abs();
 
-        // < -1024 = verified quiet state (zero tactical captures -> tighten by -20 cp)
-        // > +1024 = verified hanging pieces / tactical tension (widen by +20 cp)
-        let volatility_adj = -((root_volatility_logit < -1024) as i16) * 20
-            + ((root_volatility_logit > 1024) as i16) * 20;
+        // < -1024 = verified quiet state (zero tactical captures -> tighten by -25 cp)
+        // > +1024 = verified hanging pieces / tactical tension (widen by +25 cp)
+        let volatility_adj = -((root_volatility_logit < -1024) as i16) * 25
+            + ((root_volatility_logit > 1024) as i16) * 25;
 
         35 + ((abs_score > 100) as i16) * 10
            + ((abs_score > 250) as i16) * 20
