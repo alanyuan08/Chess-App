@@ -15,6 +15,7 @@ use crate::nnue_network::*;
 use crate::search_command::*;
 
 pub type PieceToHistory = [[[[i16; 64]; 13]; 64]; 13];
+pub static EMPTY_CONT_HISTORY: [[i16; 64]; 13] = [[0; 64]; 13];
 
 #[derive(Clone)] 
 pub struct SearchWorker  {
@@ -30,7 +31,7 @@ pub struct SearchWorker  {
     position_stack_len: usize,
 
     // Tracks the move played at each search ply (None for root or null moves)
-    move_stack: [Option<(BoardPiece, usize)>; 64],
+    move_stack: [(BoardPiece, usize); 64],
 
     killer_move_table: [[ForwardMove; 2]; 64],
     butterfly_history: [[[i16; 64]; 64]; 2],
@@ -70,7 +71,7 @@ impl SearchWorker {
             },
             position_stack_len: 0, 
 
-            move_stack: [None; 64],
+            move_stack: [(BoardPiece::NONE, 0); 64],
             
             nodes_processed: 0,
             transposition_table,
@@ -117,40 +118,31 @@ impl SearchWorker {
 
         // 1-Ply Continuation History (Countermove to opponent's last move)
         if ply_idx >= 1 {
-            if let Some((p1_mover, p1_to)) = self.move_stack[ply_idx - 1] {
-                let table = &mut self.cont_history_1ply[p1_mover as usize][p1_to];
+          let (p1_mover, p1_to) = self.move_stack[ply_idx - 1];
+          if p1_mover != BoardPiece::NONE {
+              let table = &mut self.cont_history_1ply[p1_mover as usize][p1_to];
+              Self::update_history_entry(&mut table[best_piece][best_to], bonus);
+              for &(mv, mv_mover) in failed_quiets {
+                  Self::update_history_entry(&mut table[mv_mover as usize][mv.end_sq as usize], -bonus);
+              }
+          }
+      }
 
-                Self::update_history_entry(&mut table[best_piece][best_to], bonus);
-
-                for &(mv, mv_mover) in failed_quiets {
-                    Self::update_history_entry(
-                        &mut table[mv_mover as usize][mv.end_sq as usize],
-                        -bonus,
-                    );
-                }
-            }
-        }
-
-        // 2-Ply Continuation History (Follow-up to our own previous move)
-        if ply_idx >= 2 {
-            if let Some((p2_mover, p2_to)) = self.move_stack[ply_idx - 2] {
-                let table = &mut self.cont_history_2ply[p2_mover as usize][p2_to];
-
-                Self::update_history_entry(&mut table[best_piece][best_to], bonus);
-
-                for &(mv, mv_mover) in failed_quiets {
-                    Self::update_history_entry(
-                        &mut table[mv_mover as usize][mv.end_sq as usize],
-                        -bonus,
-                    );
-                }
-            }
-        }
+      if ply_idx >= 2 {
+          let (p2_mover, p2_to) = self.move_stack[ply_idx - 2];
+          if p2_mover != BoardPiece::NONE {
+              let table = &mut self.cont_history_2ply[p2_mover as usize][p2_to];
+              Self::update_history_entry(&mut table[best_piece][best_to], bonus);
+              for &(mv, mv_mover) in failed_quiets {
+                  Self::update_history_entry(&mut table[mv_mover as usize][mv.end_sq as usize], -bonus);
+              }
+          }
+      }
     }
 
     /// Returns the combined quiet history score normalized to [-350, 350]
     /// so quiet history never outranks Killer Moves (K0 = 500, K1 = 400).
-    #[inline]
+    #[inline(always)]
     pub fn get_quiet_history_score(
         &self,
         stm: usize,
@@ -163,15 +155,13 @@ impl SearchWorker {
         let to = mv.end_sq as usize;
 
         if ply_idx >= 1 {
-            if let Some((p1_mover, p1_to)) = self.move_stack[ply_idx - 1] {
-                total += self.cont_history_1ply[p1_mover as usize][p1_to][piece][to] as i32;
-            }
+            let (p1_mover, p1_to) = self.move_stack[ply_idx - 1];
+            total += self.cont_history_1ply[p1_mover as usize][p1_to][piece][to] as i32;
         }
 
         if ply_idx >= 2 {
-            if let Some((p2_mover, p2_to)) = self.move_stack[ply_idx - 2] {
-                total += self.cont_history_2ply[p2_mover as usize][p2_to][piece][to] as i32;
-            }
+            let (p2_mover, p2_to) = self.move_stack[ply_idx - 2];
+            total += self.cont_history_2ply[p2_mover as usize][p2_to][piece][to] as i32;
         }
 
         total / 3
@@ -789,7 +779,7 @@ impl SearchWorker {
 
             // Execute null move
             let null_move = ForwardMove::NULL_MOVE;
-            self.move_stack[ply_idx] = None;
+            self.move_stack[ply_idx] = (BoardPiece::NONE, 0);
             self.process_forward_move(null_move);
 
             let null_result = self.negamax(
@@ -843,17 +833,17 @@ impl SearchWorker {
         let mut best_score = -MATE_VALUE;
 
         let cont_1ply = if ply_idx >= 1 {
-            self.move_stack[ply_idx - 1]
-                .map(|(p1_mover, p1_to)| &self.cont_history_1ply[p1_mover as usize][p1_to])
+            let (p1_mover, p1_to) = self.move_stack[ply_idx - 1];
+            &self.cont_history_1ply[p1_mover as usize][p1_to]
         } else {
-            None
+            &EMPTY_CONT_HISTORY
         };
 
         let cont_2ply = if ply_idx >= 2 {
-            self.move_stack[ply_idx - 2]
-                .map(|(p2_mover, p2_to)| &self.cont_history_2ply[p2_mover as usize][p2_to])
+            let (p2_mover, p2_to) = self.move_stack[ply_idx - 2];
+            &self.cont_history_2ply[p2_mover as usize][p2_to]
         } else {
-            None
+            &EMPTY_CONT_HISTORY
         };
 
         let mut gen_moves = ArrayVec::<ForwardMove, 256>::new();
@@ -942,7 +932,7 @@ impl SearchWorker {
 
             // Record the move at the current ply BEFORE recursing so child plies can index
             // 1-ply (Countermove) and 2-ply (Follow-up) Continuation History
-            self.move_stack[ply_idx] = Some((mover, forward_move.end_sq as usize));
+            self.move_stack[ply_idx] = (mover, forward_move.end_sq as usize);
 
             self.process_forward_move(*forward_move);
 
@@ -1305,8 +1295,8 @@ impl SearchWorker {
             &self.killer_move_table,
             &self.butterfly_history,
             &self.capture_history,
-            None,
-            None,
+            &EMPTY_CONT_HISTORY,
+            &EMPTY_CONT_HISTORY,
             only_tactical,
             false,
             false,

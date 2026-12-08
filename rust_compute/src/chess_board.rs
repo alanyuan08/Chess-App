@@ -396,8 +396,8 @@ impl ChessBoard {
         killer_move_table: &[[ForwardMove; 2]; 64],
         butterfly_history: &[[[i16; 64]; 64]; 2],
         capture_history: &[[[i16; 13]; 64]; 13],
-        cont_1ply: Option<&[[i16; 64]; 13]>,
-        cont_2ply: Option<&[[i16; 64]; 13]>,
+        cont_1ply: &[[i16; 64]; 13],
+        cont_2ply: &[[i16; 64]; 13],
         only_tactical: bool,
         is_super_quiet: bool,
         is_high_volatility: bool,
@@ -428,71 +428,63 @@ impl ChessBoard {
             Side::NONE => {}
         }
 
-        if (ply_idx as usize) < 128 {
-            let has_valid_tt = (tt_move.move_type != MoveFlag::NULL) as i16;
-            // PV is valid only if it's not a NULL move and not identical to the higher-priority TT move
-            let has_valid_pv = (pv_move_hint.move_type != MoveFlag::NULL
-                && (has_valid_tt == 0 || pv_move_hint != tt_move)) as i16;
+        let has_valid_tt = (tt_move.move_type != MoveFlag::NULL) as i16;
+        // PV is valid only if it's not a NULL move and not identical to the higher-priority TT move
+        let has_valid_pv = (pv_move_hint.move_type != MoveFlag::NULL
+            && (has_valid_tt == 0 || pv_move_hint != tt_move)) as i16;
 
-            // Skip killer lookups completely when only_tactical is true
-            let (has_k0, has_k1, k0, k1) = if !only_tactical {
-                let k0 = killer_move_table[ply_idx as usize][0];
-                let k1 = killer_move_table[ply_idx as usize][1];
+        // Skip killer lookups completely when only_tactical is true
+        let (has_k0, has_k1, k0, k1) = if !only_tactical {
+            let k0 = killer_move_table[ply_idx as usize][0];
+            let k1 = killer_move_table[ply_idx as usize][1];
 
-                let is_k0_dup = (has_valid_tt != 0 && k0 == tt_move)
-                    || (has_valid_pv != 0 && k0 == pv_move_hint);
-                let is_k1_dup = (has_valid_tt != 0 && k1 == tt_move)
-                    || (has_valid_pv != 0 && k1 == pv_move_hint);
+            let is_k0_dup = (has_valid_tt != 0 && k0 == tt_move)
+                || (has_valid_pv != 0 && k0 == pv_move_hint);
+            let is_k1_dup = (has_valid_tt != 0 && k1 == tt_move)
+                || (has_valid_pv != 0 && k1 == pv_move_hint);
 
-                (
-                    (k0.move_type != MoveFlag::NULL && !is_k0_dup) as i16,
-                    (k1.move_type != MoveFlag::NULL && !is_k1_dup) as i16,
-                    k0,
-                    k1,
-                )
+            (
+                (k0.move_type != MoveFlag::NULL && !is_k0_dup) as i16,
+                (k1.move_type != MoveFlag::NULL && !is_k1_dup) as i16,
+                k0,
+                k1,
+            )
+        } else {
+            (0, 0, ForwardMove::NULL_MOVE, ForwardMove::NULL_MOVE)
+        };
+
+        let side_history = &butterfly_history[player_index];
+
+        for m in gen_moves.iter_mut() {
+            // 1. Evaluate matching properties using strict i16 bitwise mapping
+            let is_tt = has_valid_tt & (*m == tt_move) as i16;
+            let is_pv = (1 - is_tt) * (has_valid_pv & (*m == pv_move_hint) as i16);
+            let is_k0 = (1 - is_tt) * (1 - is_pv) * (has_k0 & (*m == k0) as i16);
+            let is_k1 = (1 - is_tt) * (1 - is_pv) * (1 - is_k0) * (has_k1 & (*m == k1) as i16);
+
+            // 2. Accumulate values over a strict linear i16 equation (TT=32000 > PV=28000 > K0=500 > K1=400)
+            let added_score =
+                (is_tt * 32_000) + (is_pv * 28_000) + (is_k0 * 500) + (is_k1 * 400);
+
+            // 3. Apply combined quiet history (Butterfly + 1-ply + 2-ply) normalized to [-350..=350]
+            let remains_unchanged = 1 - is_tt - is_pv - is_k0 - is_k1;
+            let is_unmatched_quiet = remains_unchanged & (m.is_quiet() as i16);
+
+            let hist_score = if is_unmatched_quiet != 0 {
+                let start_sq = m.start_sq as usize;
+                let end_sq = m.end_sq as usize;
+                let mover = self.mailbox_piece(m.start_sq) as usize;
+
+                let total = side_history[start_sq][end_sq] as i32
+                    + cont_1ply[mover][end_sq] as i32
+                    + cont_2ply[mover][end_sq] as i32;
+
+                (total / 3) as i16
             } else {
-                (0, 0, ForwardMove::NULL_MOVE, ForwardMove::NULL_MOVE)
+                0
             };
 
-            let side_history = &butterfly_history[player_index];
-
-            for m in gen_moves.iter_mut() {
-                // 1. Evaluate matching properties using strict i16 bitwise mapping
-                let is_tt = has_valid_tt & (*m == tt_move) as i16;
-                let is_pv = (1 - is_tt) * (has_valid_pv & (*m == pv_move_hint) as i16);
-                let is_k0 = (1 - is_tt) * (1 - is_pv) * (has_k0 & (*m == k0) as i16);
-                let is_k1 = (1 - is_tt) * (1 - is_pv) * (1 - is_k0) * (has_k1 & (*m == k1) as i16);
-
-                // 2. Accumulate values over a strict linear i16 equation (TT=32000 > PV=28000 > K0=500 > K1=400)
-                let added_score =
-                    (is_tt * 32_000) + (is_pv * 28_000) + (is_k0 * 500) + (is_k1 * 400);
-
-                // 3. Apply combined quiet history (Butterfly + 1-ply + 2-ply) normalized to [-350..=350]
-                let remains_unchanged = 1 - is_tt - is_pv - is_k0 - is_k1;
-                let is_unmatched_quiet = remains_unchanged & (m.is_quiet() as i16);
-
-                let hist_score = if is_unmatched_quiet != 0 {
-                    let start_sq = m.start_sq as usize;
-                    let end_sq = m.end_sq as usize;
-                    let mut total = side_history[start_sq][end_sq] as i32;
-
-                    if cont_1ply.is_some() || cont_2ply.is_some() {
-                        let mover = self.mailbox_piece(m.start_sq) as usize;
-                        if let Some(c1) = cont_1ply {
-                            total += c1[mover][end_sq] as i32;
-                        }
-                        if let Some(c2) = cont_2ply {
-                            total += c2[mover][end_sq] as i32;
-                        }
-                    }
-
-                    (total / 3) as i16
-                } else {
-                    0
-                };
-
-                m.pv_score = (m.pv_score * remains_unchanged) + added_score + hist_score;
-            }
+            m.pv_score = (m.pv_score * remains_unchanged) + added_score + hist_score;
         }
 
         gen_moves.sort_unstable_by_key(|cmd| -cmd.pv_score);
