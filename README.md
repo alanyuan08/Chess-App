@@ -4,11 +4,13 @@
 
 - **Presentation Layer:** Python PySide6 for drag and drop interface
   
-- **Compute Engine:** Rust Maturin for Adversarial Search - Negamax with Quiescence Search with advanced pruning techniques such as Killer Move Heuristics, Reverse Futility Pruning, Late Move Reduction, Principal Variation Search, Move / Capture History, and Null-Move Pruning. The engine uses Static Exchange Evaluation and Violatility Index for Move Ordering. 
+- **Compute Engine:** Rust Maturin for Adversarial Search - Negamax with Quiescence Search with advanced pruning techniques such as Killer Move Heuristics, Aspiration Window, Reverse Futility Pruning, Late Move Reduction, Principal Variation Search, Butterfly / Capture and Continuation History, and Null-Move Pruning. The engine uses Static Exchange Evaluation and Volatility Index for Move Ordering. 
 
 The engine processes 16+ million nodes per second on Apple M4 Pro (8 Performance Threads) and averages 24+ depth on 10 second search. 
 
 - **Move Generation:** BitBoard for board representation and BitBoard Magic Number to calculate moves for sliding pieces. 
+
+- **Lazy SMP Multi-Threading:** Lazy SMP Multi-Threading for Multi-Thread Coordination 
 
 - **Evaluation:** Self-trained NNUE (Dual-Perspective HalfKA) using Lichess FEN -> Score Positions.
 
