@@ -397,6 +397,8 @@ impl ChessBoard {
         butterfly_history: &[[[i16; 64]; 64]; 2],
         capture_history: &[[[i16; 6]; 64]; 12],
         only_tactical: bool,
+        is_super_quiet: bool,
+        is_high_volatility: bool,
     ) {
         let player_index = self.player_index(self.active_player);
         let opp_index = self.player_index(self.opponent_player());
@@ -425,17 +427,34 @@ impl ChessBoard {
             let has_valid_pv = (pv_move_hint.move_type != MoveFlag::NULL
                 && (has_valid_tt == 0 || pv_move_hint != tt_move)) as i16;
 
-            let k0 = killer_move_table[ply_idx as usize][0];
-            let k1 = killer_move_table[ply_idx as usize][1];
+            // Skip killer lookups completely when only_tactical is true
+            let (has_k0, has_k1, k0, k1) = if !only_tactical {
+                let k0 = killer_move_table[ply_idx as usize][0];
+                let k1 = killer_move_table[ply_idx as usize][1];
 
-            // Deduplicate killer moves against both TT and PV hints
-            let is_k0_dup = (has_valid_tt != 0 && k0 == tt_move)
-                || (has_valid_pv != 0 && k0 == pv_move_hint);
-            let is_k1_dup = (has_valid_tt != 0 && k1 == tt_move)
-                || (has_valid_pv != 0 && k1 == pv_move_hint);
+                let is_k0_dup = (has_valid_tt != 0 && k0 == tt_move)
+                    || (has_valid_pv != 0 && k0 == pv_move_hint);
+                let is_k1_dup = (has_valid_tt != 0 && k1 == tt_move)
+                    || (has_valid_pv != 0 && k1 == pv_move_hint);
 
-            let has_k0 = (k0.move_type != MoveFlag::NULL && !is_k0_dup) as i16;
-            let has_k1 = (k1.move_type != MoveFlag::NULL && !is_k1_dup) as i16;
+                (
+                    (k0.move_type != MoveFlag::NULL && !is_k0_dup) as i16,
+                    (k1.move_type != MoveFlag::NULL && !is_k1_dup) as i16,
+                    k0,
+                    k1,
+                )
+            } else {
+                (0, 0, ForwardMove::NULL_MOVE, ForwardMove::NULL_MOVE)
+            };
+
+            // +200 in high volatility: pushes equal/borderline captures ahead of K0 (500) & K1 (400)
+            // -200 in super quiet: lets K0/K1 & top butterfly history run ahead of dubious captures
+            // Skip shift when only_tactical is true since all moves are noisy anyway
+            let noisy_volatility_adj: i16 = if !only_tactical {
+                (is_high_volatility as i16) * 200 - (is_super_quiet as i16) * 200
+            } else {
+                0
+            };
 
             let side_history = &butterfly_history[player_index];
 
@@ -450,13 +469,20 @@ impl ChessBoard {
                 let added_score =
                     (is_tt * 32_000) + (is_pv * 28_000) + (is_k0 * 500) + (is_k1 * 400);
 
-                // 3. Apply butterfly history [-350..=350] to unmatched quiet moves (MOVE, PAWNOPENMOVE, CASTLE)
+                // 3. Apply butterfly history [-350..=350] to unmatched quiet moves
+                //    and volatility adjustment [-200..=200] to unmatched noisy moves
                 let remains_unchanged = 1 - is_tt - is_pv - is_k0 - is_k1;
-                let is_unmatched_quiet = remains_unchanged & (m.is_quiet() as i16);
+                let is_quiet = m.is_quiet() as i16;
+                let is_unmatched_quiet = remains_unchanged & is_quiet;
+                let is_unmatched_noisy = remains_unchanged & (1 - is_quiet);
+
                 let hist_score =
                     side_history[m.start_sq as usize][m.end_sq as usize] * is_unmatched_quiet;
+                let noisy_adj = noisy_volatility_adj * is_unmatched_noisy;
 
-                m.pv_score = (m.pv_score * remains_unchanged) + added_score + hist_score;
+                m.pv_score = (m.pv_score.saturating_add(noisy_adj) * remains_unchanged)
+                    + added_score
+                    + hist_score;
             }
         }
 

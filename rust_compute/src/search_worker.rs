@@ -751,6 +751,8 @@ impl SearchWorker {
             &self.butterfly_history,
             &self.capture_history,
             false,
+            is_super_quiet,
+            is_high_volatility,
         );
 
          // 6. Move Search Loop
@@ -1126,8 +1128,13 @@ impl SearchWorker {
         let mut best_move = ForwardMove::NULL_MOVE;
         let mut search_quiet_checks = false;
 
+        let (static_eval, volatility_logit) = if king_in_check {
+            (0, 0)
+        } else {
+            (self.static_eval(), self.capture_volatility())
+        };
+
         if !king_in_check {
-            let static_eval = self.static_eval();
             best_score = static_eval;
 
             if best_score >= beta {
@@ -1163,6 +1170,9 @@ impl SearchWorker {
         let mut legal_moves_played = 0;
         
         let only_tactical = (!king_in_check || q_ply >= 2) && !search_quiet_checks;
+        
+        let is_super_quiet = volatility_logit < -1024;
+        let is_high_volatility = volatility_logit > 1024;
         self.chess_board.generate_moves(
             &mut gen_moves,
             ForwardMove::NULL_MOVE,
@@ -1172,6 +1182,8 @@ impl SearchWorker {
             &self.butterfly_history,
             &self.capture_history,
             only_tactical,
+            is_super_quiet,
+            is_high_volatility
         );
 
         // 5. Quiescence Search (MVV-LVA Short-Circuit + Delta Pruning)
