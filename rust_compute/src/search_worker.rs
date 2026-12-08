@@ -80,42 +80,6 @@ impl SearchWorker {
         }
     }
 
-    pub fn compute_volatility_target(&mut self, fen: &str) -> f32 {
-        // 1. Reset per-position traversal & node counters cleanly
-        self.nodes_processed = 0;
-        self.position_stack_len = 0;
-        self.history_index = 0;
-        self.age = self.age.wrapping_add(1);
-
-        // 1. Load FEN & refresh self.board_accumulator
-        let _ =  self.chess_board.set_fen(fen, &mut self.board_accumulator);
-
-        // 2. Static NNUE evaluation
-        let static_a: i16 = self.chess_board.evaluate(
-            &self.board_accumulator,
-            &mut self.thread_buffer,
-        );
-
-        // 3. Window [static_a, static_a + 50]
-        let alpha = static_a;
-        let beta = static_a.saturating_add(50);
-
-        let search_res = self.negamax(
-            2,
-            0,
-            alpha,
-            beta,
-            ForwardMove::NULL_MOVE,
-            false,
-        );
-
-        // 5. Aggressive exponential ramp over [0.0, 50.0] (k = 8.0)
-        const K: f32 = 8.0;
-        let delta = ((search_res.score - static_a) as f32).clamp(0.0, 50.0);
-        (((K * (delta / 50.0)).exp() - 1.0) / (K.exp() - 1.0)).min(1.0)
-
-    }
-
     #[inline(always)]
     fn add_history_gravity(entry: &mut i16, bonus: i32) {
         let clamped = bonus.clamp(-MAX_HISTORY, MAX_HISTORY);
