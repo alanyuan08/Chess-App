@@ -386,6 +386,7 @@ impl ChessBoard {
     }
 
     // Generate Pseudo-Moves - Only Validate King Safety for Castle / King Movement
+    #[allow(clippy::too_many_arguments)]
     pub fn generate_moves(
         &mut self,
         gen_moves: &mut ArrayVec<ForwardMove, 256>,
@@ -1383,7 +1384,6 @@ impl ChessBoard {
         let from_bb = 1u64 << m.start_sq;
         let to_bb = 1u64 << m.end_sq;
 
-        // 1. Determine the resulting moving piece type (accounting for promotions)
         let moving_piece = match m.move_type {
             MoveFlag::PROMOTIONQUEEN => BoardPiece::WQUEEN,
             MoveFlag::PROMOTIONROOK => BoardPiece::WROOK,
@@ -1392,72 +1392,35 @@ impl ChessBoard {
             _ => self.mailbox_piece(m.start_sq),
         };
 
-        // 2. Updated occupancy after `m` executes (used for sliding direct & discovered checks)
+        // 1. Update occupancy (including en-passant capture and castling rook)
         let mut occ = (self.occupied ^ from_bb) | to_bb;
-        if m.move_type == MoveFlag::ENPASSANT {
-            occ ^= 1u64 << m.capture_sq;
-        } else if m.move_type == MoveFlag::KINGSIDECASTLE {
-            let rook_from = m.start_sq + 3;
-            let rook_to = m.start_sq + 1;
-            occ ^= (1u64 << rook_from) | (1u64 << rook_to);
-        } else if m.move_type == MoveFlag::QUEENSIDECASTLE {
-            let rook_from = m.start_sq - 4;
-            let rook_to = m.start_sq - 1;
-            occ ^= (1u64 << rook_from) | (1u64 << rook_to);
+        match m.move_type {
+            MoveFlag::ENPASSANT => occ ^= 1u64 << m.capture_sq,
+            MoveFlag::KINGSIDECASTLE => occ ^= (1u64 << (m.start_sq + 3)) | (1u64 << (m.start_sq + 1)),
+            MoveFlag::QUEENSIDECASTLE => occ ^= (1u64 << (m.start_sq - 4)) | (1u64 << (m.start_sq - 1)),
+            _ => {}
         }
 
-        // 3. Direct Check from `m.end_sq`
-        let direct_check = match moving_piece.to_victim_type() {
-            // Pawn (0)
+        // 2. Non-slider direct checks (Pawns & Knights only)
+        let non_slider_check = match moving_piece.to_victim_type() {
             0 => {
-                let pawn_attacks = if stm == 0 {
+                let attacks = if stm == 0 {
                     ((to_bb << 7) & NOT_H_FILE) | ((to_bb << 9) & NOT_A_FILE)
                 } else {
                     ((to_bb >> 9) & NOT_H_FILE) | ((to_bb >> 7) & NOT_A_FILE)
                 };
-                (pawn_attacks & self.kings[opp]) != 0
+                (attacks & self.kings[opp]) != 0
             }
-            // Knight (1)
             1 => (KNIGHT_ATTACKS[m.end_sq as usize] & self.kings[opp]) != 0,
-            // Bishop (2)
-            2 => (bishop_attack_paths(m.end_sq, occ) & self.kings[opp]) != 0,
-            // Rook (3)
-            3 => (rook_attack_paths(m.end_sq, occ) & self.kings[opp]) != 0,
-            // Queen (4)
-            4 => {
-                ((bishop_attack_paths(m.end_sq, occ) | rook_attack_paths(m.end_sq, occ))
-                    & self.kings[opp])
-                    != 0
-            }
-            // King (5): cannot give direct check, but castling rook can!
-            _ => {
-                if m.move_type == MoveFlag::KINGSIDECASTLE {
-                    let rook_to = m.start_sq + 1;
-                    (rook_attack_paths(rook_to, occ) & self.kings[opp]) != 0
-                } else if m.move_type == MoveFlag::QUEENSIDECASTLE {
-                    let rook_to = m.start_sq - 1;
-                    (rook_attack_paths(rook_to, occ) & self.kings[opp]) != 0
-                } else {
-                    false
-                }
-            }
+            _ => false,
         };
 
-        if direct_check {
-            return true;
-        }
-
-        // 4. Discovered Check (removing `from_bb` and/or en-passant `capture_sq` opens a slider ray onto `opp_king_sq`)
+        // 3. All slider checks (direct, discovered, promotions, AND castling rook checks!)
         let our_rooks_queens = self.rooks[stm] | self.queens[stm];
-        if (rook_attack_paths(opp_king_sq, occ) & our_rooks_queens) != 0 {
-            return true;
-        }
-
         let our_bishops_queens = self.bishops[stm] | self.queens[stm];
-        if (bishop_attack_paths(opp_king_sq, occ) & our_bishops_queens) != 0 {
-            return true;
-        }
 
-        false
+        non_slider_check
+            || (rook_attack_paths(opp_king_sq, occ) & our_rooks_queens) != 0
+            || (bishop_attack_paths(opp_king_sq, occ) & our_bishops_queens) != 0
     }
 }

@@ -80,6 +80,33 @@ impl SearchWorker {
         }
     }
 
+    pub fn compute_volatility_target(&mut self, fen: &str) -> f32 {
+        // 1. Reset per-position traversal & node counters cleanly
+        self.nodes_processed = 0;
+        self.position_stack_len = 0;
+        self.history_index = 0;
+        self.age = self.age.wrapping_add(1);
+
+        // 2. Load FEN & refresh self.board_accumulator
+        let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
+
+        // 3. Pure material baseline
+        let static_a: i16 = self.chess_board.material_eval();
+
+        // 4. Zero-window / narrow-window tactical Q-search [static_a, static_a + 50]
+        let alpha = static_a;
+        let beta = static_a.saturating_add(50);
+
+        let q_score = self.quiescence_search(alpha, beta, 0, 0);
+
+        // 5. Binary target: 1.0 if material swings >= 50 cp, else 0.0
+        if q_score.score - static_a >= 50 {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
     #[inline(always)]
     fn add_history_gravity(entry: &mut i16, bonus: i32) {
         let clamped = bonus.clamp(-MAX_HISTORY, MAX_HISTORY);
@@ -115,26 +142,18 @@ impl SearchWorker {
 
     #[inline]
     pub fn age_butterfly_history(&mut self) {
-        for side in 0..2 {
-            for from in 0..64 {
-                for to in 0..64 {
-                    self.butterfly_history[side][from][to] >>= 1;
-                }
-            }
+        for entry in self.butterfly_history.as_flattened_mut().as_flattened_mut() {
+            *entry >>= 1;
         }
     }
 
     #[inline]
     fn age_capture_history(&mut self) {
-        for piece in self.capture_history.iter_mut() {
-            for sq in piece.iter_mut() {
-                for victim in sq.iter_mut() {
-                    *victim >>= 1;
-                }
-            }
+        for victim in self.capture_history.as_flattened_mut().as_flattened_mut() {
+            *victim >>= 1;
         }
     }
-    
+        
     /// Gravity formula: adds `bonus` while smoothly clamping entries within [-350, 350]
     /// so quiet history never outranks Killer Moves (K0 = 500, K1 = 400).
     #[inline(always)]
@@ -170,43 +189,16 @@ impl SearchWorker {
         }
     }
 
-    pub fn compute_volatility_target(&mut self, fen: &str) -> f32 {
-        // 1. Reset per-position traversal & node counters cleanly
-        self.nodes_processed = 0;
-        self.position_stack_len = 0;
-        self.history_index = 0;
-        self.age = self.age.wrapping_add(1);
-
-        // 2. Load FEN & refresh self.board_accumulator
-        let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
-
-        // 3. Pure material baseline
-        let static_a: i16 = self.chess_board.material_eval();
-
-        // 4. Zero-window / narrow-window tactical Q-search [static_a, static_a + 50]
-        let alpha = static_a;
-        let beta = static_a.saturating_add(50);
-
-        let q_score = self.tactical_qsearch(alpha, beta, 0);
-
-        // 5. Binary target: 1.0 if material swings >= 50 cp, else 0.0
-        if q_score - static_a >= 50 {
-            1.0
-        } else {
-            0.0
-        }
-    }
-
     #[inline(always)]
     fn get_aspiration_delta(score: i16, root_volatility_logit: i32) -> i16 {
         let abs_score = score.saturating_abs();
 
-        // < -800 = verified quiet state (zero tactical captures -> tighten by -20 cp)
-        // > +800 = verified hanging pieces / tactical tension (widen by +20 cp)
-        let volatility_adj = -((root_volatility_logit < -800) as i16) * 20
-            + ((root_volatility_logit > 800) as i16) * 20;
+        // < -1024 = verified quiet state (zero tactical captures -> tighten by -20 cp)
+        // > +1024 = verified hanging pieces / tactical tension (widen by +20 cp)
+        let volatility_adj = -((root_volatility_logit < -1024) as i16) * 20
+            + ((root_volatility_logit > 1024) as i16) * 20;
 
-        25 + ((abs_score > 100) as i16) * 10
+        35 + ((abs_score > 100) as i16) * 10
            + ((abs_score > 250) as i16) * 20
            + ((abs_score > 450) as i16) * 30
            + volatility_adj
@@ -433,6 +425,7 @@ impl SearchWorker {
     // A simple, linear-logarithmic approximation using integer division:
     // R increases slowly as depth and move count grow.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn get_reduced_depth(
         &self,
         depth: i8,
@@ -638,8 +631,8 @@ impl SearchWorker {
         };
 
         let is_pv = beta - alpha > 1;
-        let is_super_quiet = volatility_logit < -800;
-        let is_high_volatility = volatility_logit > 800;
+        let is_super_quiet = volatility_logit < -1024;
+        let is_high_volatility = volatility_logit > 1024;
 
         // 4. Reverse Futility Pruning (Non-PV nodes, capture-settled & fortress-aware margin)
         let is_high_confidence = (static_eval.abs() <= 150) && is_super_quiet;
@@ -761,18 +754,15 @@ impl SearchWorker {
         );
 
          // 6. Move Search Loop
-        let is_super_quiet = volatility_logit < -800;
         let is_high_confidence = (static_eval.abs() <= 150) && is_super_quiet;
         let can_prune_safely = !is_pv & !king_in_check & (alpha.abs() < MATE_THRESHOLD - 256);
 
         // Futility Pruning (depth <= 2): skip quiet moves that cannot bridge the score deficit to alpha
-        // Tighten margin slightly when verified super-quiet (< -800 logit)
         let can_fp = can_prune_safely & (depth <= 2);
         let futility_margin = 90 + (depth as i16) * 80 - (is_super_quiet as i16) * 20;
         let can_static_fp = can_fp && (static_eval + futility_margin <= alpha);
 
         // Late Move Pruning (LMP):
-        // Tighten when verified super-quiet (< -800), inside +/- 150 cp, and trailing alpha by > 70 cp
         let can_lmp = can_prune_safely & (depth <= 3);
         let depth_sq = depth * depth;
         let tighten_lmp = (is_high_confidence & (static_eval + 70 < alpha)) as i8;
@@ -1228,26 +1218,24 @@ impl SearchWorker {
         }
 
         // 6. Checkmate/Stalemate Terminal Node Resolutions
-        if legal_moves_played == 0 {
-            if king_in_check {
-                let terminal_score = -MATE_VALUE + ply;
+        if legal_moves_played == 0 && king_in_check {
+            let terminal_score = -MATE_VALUE + ply;
 
-                self.transposition_table.store(
-                    hash,
-                    terminal_score,
-                    q_depth,
-                    ply,
-                    self.age,
-                    ForwardMove::NULL_MOVE,
-                    HashFlag::EXACT,
-                );
+            self.transposition_table.store(
+                hash,
+                terminal_score,
+                q_depth,
+                ply,
+                self.age,
+                ForwardMove::NULL_MOVE,
+                HashFlag::EXACT,
+            );
 
-                return SearchResult {
-                    score: terminal_score,
-                    best_move: ForwardMove::NULL_MOVE,
-                    was_aborted: false,
-                };
-            }
+            return SearchResult {
+                score: terminal_score,
+                best_move: ForwardMove::NULL_MOVE,
+                was_aborted: false,
+            };
         }
 
         // Pure Fail-Soft TT Storage and Return Contract
@@ -1274,83 +1262,5 @@ impl SearchWorker {
             best_move,
             was_aborted: false,
         }
-    }
-
-    /// Pure capture/promotion tactical Q-search (zero SEE pruning) for training-label generation:
-    /// - When in check: initializes `best_score = -MATE_VALUE + (q_ply as i16)` and searches ALL legal evasions
-    /// - When not in check: stands pat at `material_eval()` and searches captures & promotions only
-    pub fn tactical_qsearch(&mut self, mut alpha: i16, beta: i16, q_ply: i16) -> i16 {
-        let king_in_check = self.chess_board.is_in_check();
-        let mut best_score;
-
-        // 1. Standing Pat (only valid when NOT in check)
-        if !king_in_check {
-            let static_eval = self.chess_board.material_eval();
-            best_score = static_eval;
-
-            if best_score >= beta {
-                return best_score;
-            }
-            if best_score > alpha {
-                alpha = best_score;
-            }
-        } else {
-            best_score = -MATE_VALUE + (q_ply as i16);
-        }
-
-        // Depth cap to prevent infinite check/sacrifice loops
-        if q_ply >= MAX_Q_PLY {
-            return best_score;
-        }
-
-        // Generate all evasions when in check; captures & promotions only (`only_tactical = true`) otherwise
-        static EMPTY_KILLERS: [[ForwardMove; 2]; 128] = [[ForwardMove::NULL_MOVE; 2]; 128];
-        static EMPTY_HISTORY: [[[i16; 64]; 64]; 2] = [[[0; 64]; 64]; 2];
-        static EMPTY_CAPTURE_HISTORY: [[[i16; 6]; 64]; 12] = [[[0; 6]; 64]; 12];
-
-        let mut moves = ArrayVec::<ForwardMove, 256>::new();
-        self.chess_board.generate_moves(
-            &mut moves,
-            ForwardMove::NULL_MOVE,
-            ForwardMove::NULL_MOVE,
-            q_ply as i16,
-            &EMPTY_KILLERS,
-            &EMPTY_HISTORY,
-            &EMPTY_CAPTURE_HISTORY,
-            !king_in_check,
-        );
-
-        let mut legal_moves = 0u16;
-
-        for forward_move in moves.iter() {
-            // --- STATE COMMITMENT & LEGALITY FILTER ---
-            self.process_forward_move(*forward_move);
-            if self.chess_board.is_previous_player_king_in_check() {
-                self.process_backward_move();
-                continue;
-            }
-            legal_moves += 1;
-
-            // Zero SEE pruning: resolve every capture/promotion/evasion sequence cleanly
-            let score = -self.tactical_qsearch(-beta, -alpha, q_ply + 1);
-            self.process_backward_move();
-
-            if score > best_score {
-                best_score = score;
-            }
-            if score >= beta {
-                return best_score;
-            }
-            if score > alpha {
-                alpha = score;
-            }
-        }
-
-        // Checkmate detection when in check with zero legal evasions
-        if king_in_check && legal_moves == 0 {
-            return -MATE_VALUE + (q_ply as i16);
-        }
-
-        best_score
     }
 }
