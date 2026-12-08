@@ -393,9 +393,11 @@ impl ChessBoard {
         pv_move_hint: ForwardMove,
         tt_move: ForwardMove,
         ply_idx: i16,
-        killer_move_table: &[[ForwardMove; 2]; 128],
+        killer_move_table: &[[ForwardMove; 2]; 64],
         butterfly_history: &[[[i16; 64]; 64]; 2],
-        capture_history: &[[[i16; 6]; 64]; 12],
+        capture_history: &[[[i16; 13]; 64]; 13],
+        cont_1ply: Option<&[[i16; 64]; 13]>,
+        cont_2ply: Option<&[[i16; 64]; 13]>,
         only_tactical: bool,
         is_super_quiet: bool,
         is_high_volatility: bool,
@@ -406,7 +408,7 @@ impl ChessBoard {
 
         // Compute SEE threshold once from NNUE q-search volatility:
         // High volatility (-120): rescues tactical sacrifices that start a hidden q-search sequence
-        // Super quiet (+50): pushes marginal captures below Killers (500/400) & top butterfly history
+        // Super quiet (+50): pushes marginal captures below Killers (500/400) & top quiet history
         let see_threshold: i16 = ((is_super_quiet as i16) * 50) - ((is_high_volatility as i16) * 120);
 
         // Generate Moves
@@ -465,11 +467,29 @@ impl ChessBoard {
                 let added_score =
                     (is_tt * 32_000) + (is_pv * 28_000) + (is_k0 * 500) + (is_k1 * 400);
 
-                // 3. Apply butterfly history [-350..=350] to unmatched quiet moves
+                // 3. Apply combined quiet history (Butterfly + 1-ply + 2-ply) normalized to [-350..=350]
                 let remains_unchanged = 1 - is_tt - is_pv - is_k0 - is_k1;
                 let is_unmatched_quiet = remains_unchanged & (m.is_quiet() as i16);
-                let hist_score =
-                    side_history[m.start_sq as usize][m.end_sq as usize] * is_unmatched_quiet;
+
+                let hist_score = if is_unmatched_quiet != 0 {
+                    let start_sq = m.start_sq as usize;
+                    let end_sq = m.end_sq as usize;
+                    let mut total = side_history[start_sq][end_sq] as i32;
+
+                    if cont_1ply.is_some() || cont_2ply.is_some() {
+                        let mover = self.mailbox_piece(m.start_sq) as usize;
+                        if let Some(c1) = cont_1ply {
+                            total += c1[mover][end_sq] as i32;
+                        }
+                        if let Some(c2) = cont_2ply {
+                            total += c2[mover][end_sq] as i32;
+                        }
+                    }
+
+                    (total / 3) as i16
+                } else {
+                    0
+                };
 
                 m.pv_score = (m.pv_score * remains_unchanged) + added_score + hist_score;
             }

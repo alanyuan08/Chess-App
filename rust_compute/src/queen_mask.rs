@@ -5,16 +5,16 @@ use crate::chess_board::*;
 use arrayvec::ArrayVec;
 
 pub fn queen_moves(
-    chess_board: &mut ChessBoard, 
-    player_index: usize, 
+    chess_board: &mut ChessBoard,
+    player_index: usize,
     opp_index: usize,
-    moves: &mut ArrayVec::<ForwardMove, 256>,
+    moves: &mut ArrayVec<ForwardMove, 256>,
     only_tactical: bool,
-    capture_history: &[[[i16; 6]; 64]; 12],
+    capture_history: &[[[i16; 13]; 64]; 13],
     see_threshold: i16,
-)  {
-
+) {
     let mut queen_bitboard = chess_board.queens[player_index];
+    let attacker_idx = (player_index * 6) + (BoardPiece::WQUEEN as usize);
 
     while queen_bitboard != 0 {
         let queen = queen_bitboard.trailing_zeros() as u8;
@@ -27,18 +27,17 @@ pub fn queen_moves(
             let mut queen_moves = total_attacks & !chess_board.occupied;
             while queen_moves != 0 {
                 let target = queen_moves.trailing_zeros() as u8;
-                moves.push(ForwardMove { 
-                    start_sq: queen, 
-                    end_sq: target, 
+                moves.push(ForwardMove {
+                    start_sq: queen,
+                    end_sq: target,
                     capture_sq: target,
-                    move_type: MoveFlag::MOVE, 
-                    pv_score: 0 
+                    move_type: MoveFlag::MOVE,
+                    pv_score: 0,
                 });
                 queen_moves &= queen_moves - 1;
             }
         }
 
-        let attacker_idx = (player_index * 6) + (BoardPiece::WQUEEN.to_victim_type() as usize);
         let mut queen_captures = total_attacks & chess_board.all_pieces[opp_index];
         while queen_captures != 0 {
             let target = queen_captures.trailing_zeros() as u8;
@@ -48,8 +47,7 @@ pub fn queen_moves(
             let attacker_val: i16 = 900;
             let mvv_lva = (victim_val * 10) - attacker_val;
 
-            let cap_hist = capture_history[attacker_idx][target as usize]
-                [victim_piece.to_victim_type() as usize];
+            let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
 
             // Evaluate the exchange sequence starting with the queen
             let see_score = chess_board.see(queen, target, attacker_val, victim_val);

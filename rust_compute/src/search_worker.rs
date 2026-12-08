@@ -14,6 +14,8 @@ use crate::chess_board::*;
 use crate::nnue_network::*;
 use crate::search_command::*;
 
+pub type PieceToHistory = [[[[i16; 64]; 13]; 64]; 13];
+
 #[derive(Clone)] 
 pub struct SearchWorker  {
     transposition_table: Arc<TranspositionTable>,
@@ -27,10 +29,15 @@ pub struct SearchWorker  {
     traversed_positions: [u64; MAX_GAME_MOVES],
     position_stack_len: usize,
 
-    killer_move_table: [[ForwardMove; 2]; 128],
-    butterfly_history: [[[i16; 64]; 64]; 2],
+    // Tracks the move played at each search ply (None for root or null moves)
+    move_stack: [Option<(BoardPiece, usize)>; 64],
 
-    capture_history: [[[i16; 6]; 64]; 12],
+    killer_move_table: [[ForwardMove; 2]; 64],
+    butterfly_history: [[[i16; 64]; 64]; 2],
+    capture_history: [[[i16; 13]; 64]; 13],
+    cont_history_1ply: Box<PieceToHistory>,
+    cont_history_2ply: Box<PieceToHistory>,
+
     thread_id: usize,
 
     thread_buffer: NnueInferenceBuffer,
@@ -62,14 +69,18 @@ impl SearchWorker {
                 [0; MAX_GAME_MOVES]
             },
             position_stack_len: 0, 
+
+            move_stack: [None; 64],
             
             nodes_processed: 0,
             transposition_table,
 
-            killer_move_table: [[ForwardMove::NULL_MOVE; 2]; 128],
+            killer_move_table: [[ForwardMove::NULL_MOVE; 2]; 64],
             butterfly_history: [[[0; 64]; 64]; 2],
+            capture_history: [[[0; 13]; 64]; 13],
+            cont_history_1ply: Self::alloc_zeroed_piece_to_history(),
+            cont_history_2ply: Self::alloc_zeroed_piece_to_history(),
 
-            capture_history: [[[0; 6]; 64]; 12],
             thread_id,
 
             thread_buffer: NnueInferenceBuffer::default(),
@@ -78,6 +89,92 @@ impl SearchWorker {
             stop_signal,
             age: 0,
         }
+    }
+
+    fn alloc_zeroed_piece_to_history() -> Box<PieceToHistory> {
+        unsafe {
+            let layout = std::alloc::Layout::new::<PieceToHistory>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut PieceToHistory;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(ptr)
+        }
+    }
+
+    #[inline]
+    pub fn update_continuation_history(
+        &mut self,
+        ply_idx: usize,
+        depth: i32,
+        best_mover: BoardPiece,
+        best_move: ForwardMove,
+        failed_quiets: &[(ForwardMove, BoardPiece)],
+    ) {
+        let bonus = depth * depth;
+        let best_piece = best_mover as usize;
+        let best_to = best_move.end_sq as usize;
+
+        // 1-Ply Continuation History (Countermove to opponent's last move)
+        if ply_idx >= 1 {
+            if let Some((p1_mover, p1_to)) = self.move_stack[ply_idx - 1] {
+                let table = &mut self.cont_history_1ply[p1_mover as usize][p1_to];
+
+                Self::update_history_entry(&mut table[best_piece][best_to], bonus);
+
+                for &(mv, mv_mover) in failed_quiets {
+                    Self::update_history_entry(
+                        &mut table[mv_mover as usize][mv.end_sq as usize],
+                        -bonus,
+                    );
+                }
+            }
+        }
+
+        // 2-Ply Continuation History (Follow-up to our own previous move)
+        if ply_idx >= 2 {
+            if let Some((p2_mover, p2_to)) = self.move_stack[ply_idx - 2] {
+                let table = &mut self.cont_history_2ply[p2_mover as usize][p2_to];
+
+                Self::update_history_entry(&mut table[best_piece][best_to], bonus);
+
+                for &(mv, mv_mover) in failed_quiets {
+                    Self::update_history_entry(
+                        &mut table[mv_mover as usize][mv.end_sq as usize],
+                        -bonus,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Returns the combined quiet history score normalized to [-350, 350]
+    /// so quiet history never outranks Killer Moves (K0 = 500, K1 = 400).
+    #[inline]
+    pub fn get_quiet_history_score(
+        &self,
+        stm: usize,
+        ply_idx: usize,
+        mover: BoardPiece,
+        mv: ForwardMove,
+    ) -> i32 {
+        let mut total = self.butterfly_history[stm][mv.start_sq as usize][mv.end_sq as usize] as i32;
+        let piece = mover as usize;
+        let to = mv.end_sq as usize;
+
+        if ply_idx >= 1 {
+            if let Some((p1_mover, p1_to)) = self.move_stack[ply_idx - 1] {
+                total += self.cont_history_1ply[p1_mover as usize][p1_to][piece][to] as i32;
+            }
+        }
+
+        if ply_idx >= 2 {
+            if let Some((p2_mover, p2_to)) = self.move_stack[ply_idx - 2] {
+                total += self.cont_history_2ply[p2_mover as usize][p2_to][piece][to] as i32;
+            }
+        }
+
+        total / 3
     }
 
     pub fn compute_volatility_target(&mut self, fen: &str) -> f32 {
@@ -170,7 +267,7 @@ impl SearchWorker {
         stm: usize,
         depth: i32,
         best_move: ForwardMove,
-        failed_quiets: &[ForwardMove],
+        failed_quiets: &[(ForwardMove, BoardPiece)],
     ) {
         let bonus = depth * depth;
 
@@ -181,13 +278,14 @@ impl SearchWorker {
         );
 
         // Apply malus to earlier quiet moves that failed to produce a cutoff
-        for mv in failed_quiets {
+        for &(mv, _) in failed_quiets {
             Self::update_history_entry(
                 &mut self.butterfly_history[stm][mv.start_sq as usize][mv.end_sq as usize],
                 -bonus,
             );
         }
     }
+
 
     #[inline(always)]
     fn get_aspiration_delta(score: i16, root_volatility_logit: i32) -> i16 {
@@ -640,6 +738,8 @@ impl SearchWorker {
         let extreme_score_pad = ((static_eval.abs() > 250) as i16) * 45;
         let max_rfp_depth = 3 + (hc as i8);
 
+        let ply_idx = (ply as usize) & 127;
+
         if !is_pv
             && depth <= max_rfp_depth
             && !king_in_check
@@ -689,6 +789,7 @@ impl SearchWorker {
 
             // Execute null move
             let null_move = ForwardMove::NULL_MOVE;
+            self.move_stack[ply_idx] = None;
             self.process_forward_move(null_move);
 
             let null_result = self.negamax(
@@ -741,6 +842,20 @@ impl SearchWorker {
         let mut best_move = ForwardMove::NULL_MOVE;
         let mut best_score = -MATE_VALUE;
 
+        let cont_1ply = if ply_idx >= 1 {
+            self.move_stack[ply_idx - 1]
+                .map(|(p1_mover, p1_to)| &self.cont_history_1ply[p1_mover as usize][p1_to])
+        } else {
+            None
+        };
+
+        let cont_2ply = if ply_idx >= 2 {
+            self.move_stack[ply_idx - 2]
+                .map(|(p2_mover, p2_to)| &self.cont_history_2ply[p2_mover as usize][p2_to])
+        } else {
+            None
+        };
+
         let mut gen_moves = ArrayVec::<ForwardMove, 256>::new();
         self.chess_board.generate_moves(
             &mut gen_moves,
@@ -750,6 +865,8 @@ impl SearchWorker {
             &self.killer_move_table,
             &self.butterfly_history,
             &self.capture_history,
+            cont_1ply,
+            cont_2ply,
             false,
             is_super_quiet,
             is_high_volatility,
@@ -770,11 +887,10 @@ impl SearchWorker {
         let tighten_lmp = (is_high_confidence & (static_eval + 70 < alpha)) as i8;
         let lmp_limit = (3 + depth_sq) - tighten_lmp * (1 + (depth_sq + 1) / 2);
 
-        let ply_idx = (ply as usize) & 127;
         let stm = self.chess_board.player_index(self.chess_board.active_player());
 
         // Track searched legal quiet moves so they receive malus if a later quiet move fails high
-        let mut failed_quiets = [ForwardMove::NULL_MOVE; 64];
+        let mut failed_quiets = [(ForwardMove::NULL_MOVE, BoardPiece::NONE); 64];
         let mut failed_quiet_count = 0;
         let mut failed_captures = [(0usize, 0usize, 0usize); 32];
         let mut failed_capture_count = 0;
@@ -812,17 +928,21 @@ impl SearchWorker {
                 continue;
             }
 
+            let mover = self.chess_board.mailbox_piece(forward_move.start_sq);
             let cap_tuple = if is_capture {
-                let mover = self.chess_board.mailbox_piece(forward_move.start_sq);
                 let victim = self.chess_board.mailbox_piece(forward_move.capture_sq);
                 (
-                    mover.to_nnue_type() as usize,
+                    mover as usize,
                     forward_move.end_sq as usize,
-                    victim.to_victim_type() as usize,
+                    victim as usize,
                 )
             } else {
                 (0, 0, 0)
             };
+
+            // Record the move at the current ply BEFORE recursing so child plies can index
+            // 1-ply (Countermove) and 2-ply (Follow-up) Continuation History
+            self.move_stack[ply_idx] = Some((mover, forward_move.end_sq as usize));
 
             self.process_forward_move(*forward_move);
 
@@ -957,12 +1077,23 @@ impl SearchWorker {
                                 self.killer_move_table[ply_idx][0] = *forward_move;
                             }
 
+                            let failed_quiet_slice = &failed_quiets[..failed_quiet_count];
+
                             // Reward cutoff quiet move & apply malus to earlier failed quiet moves
                             self.update_butterfly_history(
                                 stm,
                                 depth as i32,
                                 *forward_move,
-                                &failed_quiets[..failed_quiet_count],
+                                failed_quiet_slice,
+                            );
+
+                            // Update 1-ply (Countermove) and 2-ply (Follow-up) Continuation History
+                            self.update_continuation_history(
+                                ply_idx,
+                                depth as i32,
+                                mover,
+                                *forward_move,
+                                failed_quiet_slice,
                             );
                         }
 
@@ -981,7 +1112,7 @@ impl SearchWorker {
 
             // Track failed moves for history malus on subsequent beta-cutoffs
             if is_quiet && failed_quiet_count < failed_quiets.len() {
-                failed_quiets[failed_quiet_count] = *forward_move;
+                failed_quiets[failed_quiet_count] = (*forward_move, mover);
                 failed_quiet_count += 1;
             } else if is_capture && failed_capture_count < failed_captures.len() {
                 failed_captures[failed_capture_count] = cap_tuple;
@@ -1128,11 +1259,9 @@ impl SearchWorker {
         let mut best_move = ForwardMove::NULL_MOVE;
         let mut search_quiet_checks = false;
 
-        let mut volatility_logit = 0;
         // Evaluate root capture volatility once (populates thread_buffer.l2_inputs via static_eval)
         if !king_in_check {
             let static_eval = self.static_eval();
-            volatility_logit = self.capture_volatility();
             best_score = static_eval;
 
             if best_score >= beta {
@@ -1168,8 +1297,6 @@ impl SearchWorker {
         let mut legal_moves_played = 0;
         
         let only_tactical = (!king_in_check || q_ply >= 2) && !search_quiet_checks;
-        let is_super_quiet = volatility_logit < -1024;
-        let is_high_volatility = volatility_logit > 1024;
         self.chess_board.generate_moves(
             &mut gen_moves,
             ForwardMove::NULL_MOVE,
@@ -1178,9 +1305,11 @@ impl SearchWorker {
             &self.killer_move_table,
             &self.butterfly_history,
             &self.capture_history,
+            None,
+            None,
             only_tactical,
-            is_super_quiet,
-            is_high_volatility
+            false,
+            false,
         );
 
         // 5. Quiescence Search (MVV-LVA Short-Circuit + Delta Pruning)

@@ -208,15 +208,16 @@ pub fn compute_bishop_magic(sq: usize) -> u64 {
 }
 
 pub fn bishop_moves(
-    chess_board: &mut ChessBoard, 
-    player_index: usize, 
+    chess_board: &mut ChessBoard,
+    player_index: usize,
     opp_index: usize,
-    moves: &mut ArrayVec::<ForwardMove, 256>,
+    moves: &mut ArrayVec<ForwardMove, 256>,
     only_tactical: bool,
-    capture_history: &[[[i16; 6]; 64]; 12],
+    capture_history: &[[[i16; 13]; 64]; 13],
     see_threshold: i16,
-)  {
+) {
     let mut bishop_bitboard = chess_board.bishops[player_index];
+    let attacker_idx = (player_index * 6) + (BoardPiece::WBISHOP as usize);
 
     while bishop_bitboard != 0 {
         let bishop = bishop_bitboard.trailing_zeros() as u8;
@@ -227,18 +228,17 @@ pub fn bishop_moves(
 
             while bishop_moves != 0 {
                 let target = bishop_moves.trailing_zeros() as u8;
-                moves.push(ForwardMove { 
-                    start_sq: bishop, 
-                    end_sq: target, 
+                moves.push(ForwardMove {
+                    start_sq: bishop,
+                    end_sq: target,
                     capture_sq: target,
-                    move_type: MoveFlag::MOVE, 
-                    pv_score: 0
+                    move_type: MoveFlag::MOVE,
+                    pv_score: 0,
                 });
                 bishop_moves &= bishop_moves - 1;
             }
         }
 
-        let attacker_idx = (player_index * 6) + (BoardPiece::WBISHOP.to_victim_type() as usize);
         let mut bishop_captures = bishop_attack_paths & chess_board.all_pieces[opp_index];
         while bishop_captures != 0 {
             let target = bishop_captures.trailing_zeros() as u8;
@@ -248,8 +248,7 @@ pub fn bishop_moves(
             let attacker_val: i16 = 300;
             let mvv_lva = (victim_val * 10) - attacker_val;
 
-            let cap_hist = capture_history[attacker_idx][target as usize]
-                [victim_piece.to_victim_type() as usize];
+            let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
 
             // Evaluate the full exchange sequence on `target` starting with `bishop`
             let see_score = chess_board.see(bishop, target, attacker_val, victim_val);
