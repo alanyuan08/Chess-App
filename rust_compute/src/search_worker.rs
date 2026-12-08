@@ -842,10 +842,19 @@ impl SearchWorker {
         let mut best_move = ForwardMove::NULL_MOVE;
         let mut best_score = -MATE_VALUE;
 
-        let cont_1ply = 
-            self.move_stack[ply_idx - 1].map(|(p1_mover, p1_to)| &self.cont_history_1ply[p1_mover as usize][p1_to]);
-        let cont_2ply = 
-            self.move_stack[ply_idx - 2].map(|(p2_mover, p2_to)| &self.cont_history_2ply[p2_mover as usize][p2_to]);
+        let cont_1ply = if ply_idx >= 1 {
+            self.move_stack[ply_idx - 1]
+                .map(|(p1_mover, p1_to)| &self.cont_history_1ply[p1_mover as usize][p1_to])
+        } else {
+            None
+        };
+
+        let cont_2ply = if ply_idx >= 2 {
+            self.move_stack[ply_idx - 2]
+                .map(|(p2_mover, p2_to)| &self.cont_history_2ply[p2_mover as usize][p2_to])
+        } else {
+            None
+        };
 
         let mut gen_moves = ArrayVec::<ForwardMove, 256>::new();
         self.chess_board.generate_moves(
