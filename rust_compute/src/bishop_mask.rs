@@ -213,7 +213,8 @@ pub fn bishop_moves(
     opp_index: usize,
     moves: &mut ArrayVec::<ForwardMove, 256>,
     only_tactical: bool,
-    capture_history: &[[[i16; 6]; 64]; 12]
+    capture_history: &[[[i16; 6]; 64]; 12],
+    see_threshold: i16,
 )  {
     let mut bishop_bitboard = chess_board.bishops[player_index];
 
@@ -257,7 +258,7 @@ pub fn bishop_moves(
             let effective_see = see_score + (cap_hist / 32);
 
             // Good/equal captures (or history-rescued sacrifices) get +10_000; losing captures get -10_000
-            let tier_sign = ((effective_see >= 0) as i16) * 2 - 1;
+            let tier_sign = ((effective_see >= see_threshold) as i16) * 2 - 1;
             let pv_score = (tier_sign * 10_000) + mvv_lva + (cap_hist / 4);
 
             moves.push(ForwardMove {

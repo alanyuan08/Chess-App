@@ -1128,13 +1128,11 @@ impl SearchWorker {
         let mut best_move = ForwardMove::NULL_MOVE;
         let mut search_quiet_checks = false;
 
-        let (static_eval, volatility_logit) = if king_in_check {
-            (0, 0)
-        } else {
-            (self.static_eval(), self.capture_volatility())
-        };
-
+        let mut volatility_logit = 0;
+        // Evaluate root capture volatility once (populates thread_buffer.l2_inputs via static_eval)
         if !king_in_check {
+            let static_eval = self.static_eval();
+            volatility_logit = self.capture_volatility();
             best_score = static_eval;
 
             if best_score >= beta {
@@ -1170,7 +1168,6 @@ impl SearchWorker {
         let mut legal_moves_played = 0;
         
         let only_tactical = (!king_in_check || q_ply >= 2) && !search_quiet_checks;
-        
         let is_super_quiet = volatility_logit < -1024;
         let is_high_volatility = volatility_logit > 1024;
         self.chess_board.generate_moves(

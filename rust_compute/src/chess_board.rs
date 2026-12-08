@@ -404,12 +404,17 @@ impl ChessBoard {
         let opp_index = self.player_index(self.opponent_player());
         let _opponent_attack_targets = self.compute_attack_targets(self.opponent_player());
 
+        // Compute SEE threshold once from NNUE q-search volatility:
+        // High volatility (-120): rescues tactical sacrifices that start a hidden q-search sequence
+        // Super quiet (+50): pushes marginal captures below Killers (500/400) & top butterfly history
+        let see_threshold: i16 = ((is_super_quiet as i16) * 50) - ((is_high_volatility as i16) * 120);
+
         // Generate Moves
         king_moves(self, player_index, opp_index, _opponent_attack_targets, gen_moves, only_tactical, capture_history);
-        knight_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
-        rook_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
-        bishop_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
-        queen_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
+        knight_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
+        rook_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
+        bishop_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
+        queen_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
 
         match self.active_player {
             Side::WHITE => {
@@ -447,15 +452,6 @@ impl ChessBoard {
                 (0, 0, ForwardMove::NULL_MOVE, ForwardMove::NULL_MOVE)
             };
 
-            // +200 in high volatility: pushes equal/borderline captures ahead of K0 (500) & K1 (400)
-            // -200 in super quiet: lets K0/K1 & top butterfly history run ahead of dubious captures
-            // Skip shift when only_tactical is true since all moves are noisy anyway
-            let noisy_volatility_adj: i16 = if !only_tactical {
-                (is_high_volatility as i16) * 200 - (is_super_quiet as i16) * 200
-            } else {
-                0
-            };
-
             let side_history = &butterfly_history[player_index];
 
             for m in gen_moves.iter_mut() {
@@ -470,19 +466,12 @@ impl ChessBoard {
                     (is_tt * 32_000) + (is_pv * 28_000) + (is_k0 * 500) + (is_k1 * 400);
 
                 // 3. Apply butterfly history [-350..=350] to unmatched quiet moves
-                //    and volatility adjustment [-200..=200] to unmatched noisy moves
                 let remains_unchanged = 1 - is_tt - is_pv - is_k0 - is_k1;
-                let is_quiet = m.is_quiet() as i16;
-                let is_unmatched_quiet = remains_unchanged & is_quiet;
-                let is_unmatched_noisy = remains_unchanged & (1 - is_quiet);
-
+                let is_unmatched_quiet = remains_unchanged & (m.is_quiet() as i16);
                 let hist_score =
                     side_history[m.start_sq as usize][m.end_sq as usize] * is_unmatched_quiet;
-                let noisy_adj = noisy_volatility_adj * is_unmatched_noisy;
 
-                m.pv_score = (m.pv_score.saturating_add(noisy_adj) * remains_unchanged)
-                    + added_score
-                    + hist_score;
+                m.pv_score = (m.pv_score * remains_unchanged) + added_score + hist_score;
             }
         }
 
