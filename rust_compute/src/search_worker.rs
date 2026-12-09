@@ -92,6 +92,23 @@ impl SearchWorker {
         }
     }
 
+    pub fn reset_board(&mut self, fen: &str) {
+        self.history_index = 0;
+        self.position_stack_len = 0;
+        let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
+    }
+
+    pub fn new_game(&mut self) {
+        self.killer_move_table = [[ForwardMove::NULL_MOVE; 2]; 64];
+        self.butterfly_history = [[[0; 64]; 64]; 2];
+        self.capture_history = [[[0; 13]; 64]; 13];
+        unsafe {
+            std::ptr::write_bytes(self.cont_history_1ply.as_mut_ptr(), 0, self.cont_history_1ply.len());
+            std::ptr::write_bytes(self.cont_history_2ply.as_mut_ptr(), 0, self.cont_history_2ply.len());
+        }
+        self.reset_board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+    }
+
     fn alloc_zeroed_piece_to_history() -> Box<PieceToHistory> {
         unsafe {
             let layout = std::alloc::Layout::new::<PieceToHistory>();
@@ -169,7 +186,6 @@ impl SearchWorker {
 
     pub fn compute_volatility_target(&mut self, fen: &str) -> f32 {
         // 1. Reset per-position traversal & node counters cleanly
-        self.nodes_processed = 0;
         self.position_stack_len = 0;
         self.history_index = 0;
         self.age = self.age.wrapping_add(1);

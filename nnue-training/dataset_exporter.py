@@ -40,9 +40,6 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in locals(
 BINARY_OUTPUT_DIR = os.path.join(SCRIPT_DIR, "processed_shards")
 INPUT_DIR = "data"
 
-# Compute Attack Tables
-rust_compute.init_attack_tables()
-
 # The 32-bucket coordinate mapping layout array with strict horizontal mirroring.
 KING_BUCKET_MAP = [
     0,  1,  2,  3,    3,  2,  1,  0,
@@ -262,8 +259,6 @@ def run_parquet_cleaning_pass(
     Processes a single raw Parquet file in 65,536-row batches using vectorized
     Pandas pre-filters + multi-threaded Rust 30-cp NNUE qsearch validation.
     """
-    rust_compute.init_attack_tables()
-
     base_name = os.path.splitext(os.path.basename(file_path))
     parquet_file = pq.ParquetFile(file_path)
 

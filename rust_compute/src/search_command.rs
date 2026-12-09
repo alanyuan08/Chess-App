@@ -1,12 +1,15 @@
 use crate::move_command::*;
 
 pub enum SearchCommand {
-    UpdateHistory {
-        uci_move: String,
+    NewGame,
+    ResetBoard { 
+        fen: String 
     },
-    
-    StartSearch  {
-        age: i8,
+    UpdateHistory { 
+        uci_move: String 
+    },
+    StartSearch { 
+        age: i8 
     },
 }
 

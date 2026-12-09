@@ -2,10 +2,9 @@ use std::sync::atomic::{ AtomicBool, AtomicUsize, Ordering };
 use crossbeam_channel::{ unbounded, Sender, Receiver };
 use pyo3::prelude::*;
 use pyo3::types::PyString;
-use pyo3::exceptions::PyRuntimeError;
 use std::sync::Arc;
 use std::thread;
-use std::time::{ Instant, Duration };
+use std::time::{ Duration };
 
 use crate::bishop_mask::*;
 use crate::rook_mask::*;
@@ -15,7 +14,7 @@ use crate::search_worker::*;
 use crate::parser::*;
 use crate::nnue_network::*;
 use crate::search_command::*;
-use crate::move_command::*;
+use std::sync::OnceLock;
 
 pub const MAX_DEPTH: i8 = 35;
 
@@ -54,6 +53,33 @@ pub fn recommended_cache_mb(threads: usize, time_limit_secs: u64) -> usize {
     clamped.next_power_of_two()
 }
 
+static EVAL_NNUE: OnceLock<Box<NnueNetwork>> = OnceLock::new();
+static L1_CLASSIFIER_NET: OnceLock<Box<L1Classifier>> = OnceLock::new();
+
+pub fn load_eval_nnue(model_path: &str) -> Result<&'static NnueNetwork, String> {
+    if let Some(nnue) = EVAL_NNUE.get() {
+        return Ok(nnue.as_ref());
+    }
+
+    let network_box = NnueNetwork::load_from_file(model_path)
+        .map_err(|e| format!("Failed to load NNUE model at '{}': {}", model_path, e))?;
+
+    // `get_or_init` ensures if two threads race on first load, the extra Box is cleanly dropped
+    Ok(EVAL_NNUE.get_or_init(|| network_box).as_ref())
+}
+
+/// Pure Rust shared loader for L1Classifier (usable by both UCI and Python)
+pub fn load_l1_classifier(classifier_path: &str) -> Result<&'static L1Classifier, String> {
+    if let Some(classifier) = L1_CLASSIFIER_NET.get() {
+        return Ok(classifier.as_ref());
+    }
+
+    let classifier_box = L1Classifier::load_from_file(classifier_path)
+        .map_err(|e| format!("Failed to load L1Classifier model at '{}': {}", classifier_path, e))?;
+
+    Ok(L1_CLASSIFIER_NET.get_or_init(|| classifier_box).as_ref())
+}
+
 #[pyclass]
 pub struct ChessGame {
     _transposition_table: Arc<TranspositionTable>,
@@ -75,23 +101,37 @@ impl ChessGame {
     #[new]
     #[pyo3(signature = (thread_count = 1, search_time_limit = 10))]
     fn new(thread_count: usize, search_time_limit: u64) -> Self {
+        Self::init(thread_count, search_time_limit)
+    }
+
+    pub fn update_workers<'py>(&self, py: Python<'py>, uci_move: String) -> PyResult<Bound<'py, PyString>> {
+        self.update_workers_rust(uci_move);
+        Ok(PyString::new(py, ""))
+    }
+
+    pub fn compute_next_move<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        let best_move = self.compute_next_move_rust(self.search_time_limit * 1000);
+        Ok(PyString::new(py, &best_move))
+    }
+}
+
+impl ChessGame {
+    // Pure Rust constructor (usable by both Python and UCI)
+    pub fn init(thread_count: usize, search_time_limit: u64) -> Self {
+        // Init Attack Tables
+        init_attack_tables();
+
         let thread_count = thread_count.max(1);
         let search_time_limit = search_time_limit.max(1);
         let cache_mb = recommended_cache_mb(thread_count, search_time_limit);
 
-        // 1. Safely stream the 25MB packed matrix from disk straight onto the heap
-        let network_box = NnueNetwork::load_from_file(MODEL_PATH)
+        // 1. Load 25MB packed NNUE matrix once onto the heap via shared OnceLock
+        let _nnue_network: &'static NnueNetwork = load_eval_nnue(MODEL_PATH)
             .expect("Catastrophic Initializer Failure: Could not load NNUE model file matrices");
 
-        // Leak the Box memory to acquire an immutable reference for all search threads
-        let _nnue_network: &'static NnueNetwork = Box::leak(network_box);    
-
-        // 2.  Stream the 8.08KB L1 volatility classifier onto the heap and leak for 'static thread sharing
-        let classifier_box = L1Classifier::load_from_file(CLASSIFIER_MODEL_PATH)
+        // 2. Load 8.08KB L1 volatility classifier once onto the heap via shared OnceLock
+        let _l1_classifier: &'static L1Classifier = load_l1_classifier(CLASSIFIER_MODEL_PATH)
             .expect("Catastrophic Initializer Failure: Could not load L1Classifier model file");
-
-        // Leak the Box memory to acquire an immutable reference for all search threads
-        let _l1_classifier: &'static L1Classifier = Box::leak(classifier_box);
 
         // 3. Transposition Tables
         let _transposition_table = Arc::new(TranspositionTable::new(cache_mb));
@@ -128,12 +168,18 @@ impl ChessGame {
                 // Worker Thread Execution
                 while let Ok(command) = worker_reciever.recv() {
                     match command {
+                        SearchCommand::NewGame => {
+                            search_worker.new_game();
+                        }
+                        SearchCommand::ResetBoard { fen } => {
+                            search_worker.reset_board(&fen);
+                        }
                         SearchCommand::UpdateHistory { uci_move } => {
                             // Incrementally update the worker's internal state/NNUE accumulators
                             search_worker.process_move(uci_move);
                         }
                         SearchCommand::StartSearch { age } => {
-                            let (thread_best_move, nodes_processed, thread_id) = 
+                            let (thread_best_move, nodes_processed, thread_id) =
                                 search_worker.root_search(age);
 
                             let _ = main_sender_clone.send(
@@ -158,85 +204,50 @@ impl ChessGame {
             search_time_limit
         }
     }
-    
-    // Update Workers
-    pub fn update_workers<'py>(
-        &self,
-        py: Python<'py>, 
-        uci_move: String
-    ) -> PyResult<Bound<'py, PyString>> { 
-        for result_tx in &self.worker_channels {
-            let _ = result_tx.send(SearchCommand::UpdateHistory { 
-                uci_move: uci_move.clone() 
+
+
+    pub fn update_workers_rust(&self, uci_move: String) {
+        for tx in &self.worker_channels {
+            let _ = tx.send(SearchCommand::UpdateHistory {
+                uci_move: uci_move.clone(),
             });
         }
-
-        Ok(PyString::new(py, ""))
     }
 
-    // Prev Moves provided in UCI Format
-    pub fn compute_next_move<'py>(
-        &self,
-        py: Python<'py>, 
-    ) -> PyResult<Bound<'py, PyString>> {  
-        
-        // 1. Reset the Start
-        let mut total_nodes_processed = 0;
-        let start_time = Instant::now();
-
+    // Accepts dynamic millisecond budget from UCI `go` (or falls back to self.search_time_limit * 1000)
+    pub fn compute_next_move_rust(&self, time_limit_ms: u64) -> String {
         let engine_age_reference = self.search_age.fetch_add(1, Ordering::Relaxed) + 1;
         self.stop_signal.store(false, Ordering::Relaxed);
 
-        // 2. Initiate Search
-        for result_tx in &self.worker_channels {
-            let _ = result_tx.send(SearchCommand::StartSearch { age: engine_age_reference as i8 });
+        for tx in &self.worker_channels {
+            let _ = tx.send(SearchCommand::StartSearch {
+                age: engine_age_reference as i8,
+            });
         }
 
-        // 3. Initiate SEARCH_TIME_LIMIT second safety timer worker 
-        let stop_signal_clone = Arc::clone(&self.stop_signal); 
-        let search_age_clone = Arc::clone(&self.search_age); 
-        let search_limit = self.search_time_limit;
-        
+        // Millisecond precision timer (crucial for Fastchess `10+0.1` or `120+1` clocks!)
+        let stop_signal_clone = Arc::clone(&self.stop_signal);
+        let search_age_clone = Arc::clone(&self.search_age);
+
         thread::spawn(move || {
-            thread::sleep(Duration::from_secs(search_limit));
-
-            let live_engine_age = search_age_clone.load(Ordering::Relaxed);
-
-            if live_engine_age == engine_age_reference {       
+            thread::sleep(Duration::from_millis(time_limit_ms));
+            if search_age_clone.load(Ordering::Relaxed) == engine_age_reference {
                 stop_signal_clone.store(true, Ordering::Relaxed);
             }
         });
 
-        // 4. Wait for all Threads to exit
         let mut best_move = String::new();
         for _ in 0..self.thread_count {
-            match self.search_result_channel.recv() {
-                Ok(result) => {
-                    total_nodes_processed += result.nodes_processed;
-                    
-                    if result.thread_id == 0 {
-                        let unwrap_move: ForwardMove = result.thread_best_move;
-                        best_move = parse_uci(unwrap_move);
-                    }
-                }
-                Err(_) => {
-                    return Err(PyRuntimeError::new_err("Search worker thread crashed unexpectedly"));
+            if let Ok(result) = self.search_result_channel.recv() {
+                if result.thread_id == 0 {
+                    best_move = parse_uci(result.thread_best_move);
                 }
             }
         }
-
-        // 5. Return to Python
-        let elapsed_time = start_time.elapsed();
-        println!("{} Nodes Procesed in {} milliseconds", 
-            total_nodes_processed, elapsed_time.as_millis());
-                
-        let py_str = PyString::new(py, &best_move);
-        let py_obj = py_str.into_pyobject(py)?.unbind();
-        Ok(py_obj.into_bound(py))
+        best_move
     }
 }
 
-#[pyfunction]
 pub fn init_attack_tables() {
     let _ = *BISHOP_ATTACKS;
     let _ = *ROOK_ATTACKS;
