@@ -85,7 +85,7 @@ impl SearchWorker {
             thread_id,
 
             thread_buffer: NnueInferenceBuffer::default(),
-            board_accumulator: AccumulatorHistory::default(),
+            board_accumulator,
 
             stop_signal,
             age: 0,

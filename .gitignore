@@ -5,6 +5,7 @@ build/
 .venv
 .tf_venv
 **/target
+fastchess
 nnue-training/*.csv
 nnue-training/*.bin
 nnue-training/*.keras

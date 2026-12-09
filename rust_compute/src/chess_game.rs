@@ -104,12 +104,19 @@ impl ChessGame {
         Self::init(thread_count, search_time_limit)
     }
 
-    pub fn update_workers<'py>(&self, py: Python<'py>, uci_move: String) -> PyResult<Bound<'py, PyString>> {
+    pub fn update_workers<'py>(
+        &self, 
+        py: Python<'py>, 
+        uci_move: String
+    ) -> PyResult<Bound<'py, PyString>> {
         self.update_workers_rust(uci_move);
         Ok(PyString::new(py, ""))
     }
 
-    pub fn compute_next_move<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+    pub fn compute_next_move<'py>(
+        &self, 
+        py: Python<'py>
+    ) -> PyResult<Bound<'py, PyString>> {
         let best_move = self.compute_next_move_rust(self.search_time_limit * 1000);
         Ok(PyString::new(py, &best_move))
     }
@@ -205,6 +212,21 @@ impl ChessGame {
         }
     }
 
+    pub fn new_game_rust(&self) {
+        self._transposition_table.clear();
+        self.search_age.store(0, Ordering::Relaxed);
+        for tx in &self.worker_channels {
+            let _ = tx.send(SearchCommand::NewGame);
+        }
+    }
+
+    pub fn reset_board_rust(&self, fen: &str) {
+        for tx in &self.worker_channels {
+            let _ = tx.send(SearchCommand::ResetBoard {
+                fen: fen.to_string(),
+            });
+        }
+    }
 
     pub fn update_workers_rust(&self, uci_move: String) {
         for tx in &self.worker_channels {
@@ -245,6 +267,10 @@ impl ChessGame {
             }
         }
         best_move
+    }
+
+    pub fn stop_search(&self) {
+        self.stop_signal.store(true, Ordering::Relaxed);
     }
 }
 
