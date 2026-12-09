@@ -1,4 +1,4 @@
-use rust_compute::ChessGame;
+use rust_compute::chess_game::ChessGame;
 use std::io::{self, BufRead, Write};
 
 const STARTPOS_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
