@@ -21,4 +21,4 @@ nnue-training/temp_*/*
 profile.json.gz
 performance.bin
 *.pgn
-*.epd
+*.epd**/UHO_Lichess_4852_v1.epd
