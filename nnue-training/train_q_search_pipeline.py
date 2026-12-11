@@ -125,9 +125,9 @@ class L1Classifier(Model):
         self.concat = layers.Concatenate(name="perspective_multiplex")
         hidden_init = keras.initializers.HeNormal(seed=42)
 
-        # Single L1-Resident Hidden Layer: 512 -> 16 -> 1 (8,280 bytes / 8.08 KB)
+        # Single L1-Resident Hidden Layer: 512 -> 32 -> 1
         self.dense2 = layers.Dense(
-            16,
+            32,
             activation=None,
             use_bias=True,
             kernel_initializer=hidden_init,
@@ -204,7 +204,7 @@ class L1Classifier(Model):
 # --- Export L1-Resident Classifier Weights for Rust ---
 def export_l1_classifier_for_rust(model, file_path="l1_classifier.nnue"):
     with open(file_path, "wb") as f:
-        # 1. Hidden Layer 1 (512 -> 16)
+        # 1. Hidden Layer 1 (512 -> 32)
         # Input: u8/i16 (scale 128) | Weights: i8 (scale 32) | Bias: i32 (scale 4096)
         # Rust: Shift Right by 7 (>> 7) and clip to [0, 32]
         layer1 = model.get_layer("l1_hidden_layer_1")
@@ -214,7 +214,7 @@ def export_l1_classifier_for_rust(model, file_path="l1_classifier.nnue"):
         f.write(w1_quant.tobytes())
         f.write(b1_quant.tobytes())
 
-        # 2. Output Layer (16 -> 1)
+        # 2. Output Layer (32 -> 1)
         # Input: u8/i16 (scale 32) | Weights: i8 (scale 32) | Bias: i32 (scale 1024)
         # Rust: Raw i32 sum is (logit * 1024)
         output_layer = model.get_layer("noisy_gate")

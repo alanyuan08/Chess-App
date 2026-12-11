@@ -22,9 +22,27 @@ pip install --upgrade pip
 pip install .
 
 # 4. Build the standalone native UCI binary
-cd rust_compute
-RUSTFLAGS="-C target-cpu=native" maturin develop --release
-cd ..
+(
+    cd rust_compute
+    PYO3_PYTHON="$(which python3)" RUSTFLAGS="-C target-cpu=native" cargo build --release --bin uci
+)
 
-# 5. Run Fastchess compliance test from APP_DIR so relative MODEL_PATH paths resolve
-./fastchess --compliance ./rust_compute/target/release/uci
+# 1. Shallow-clone Stockfish's official books repository
+# git clone --depth 1 "https://github.com/official-stockfish/books.git" /tmp/sf_books
+
+# 2. Extract UHO_Lichess_4852_v1.epd into your chessApp folder and clean up
+# unzip -o /tmp/sf_books/UHO_Lichess_4852_v1.epd.zip -d .
+# rm -rf /tmp/sf_books
+
+# Run 100 games (50 openings x 2 colors) in Fastchess
+./fastchess \
+  -engine cmd=./rust_compute/target/release/uci dir="$(pwd)" name="AlanBot" option.Hash=256 option.Threads=8 \
+  -engine cmd="$(which stockfish)" name="SF_3000" option.Hash=256 option.Threads=8 option.UCI_LimitStrength=true option.UCI_Elo=3000 \
+  -each tc=10+0.1 proto=uci \
+  -openings file=UHO_Lichess_4852_v1.epd format=epd order=random \
+  -rounds 5 -repeat \
+  -concurrency 1 \
+  -pgnout file=alanbot_vs_sf3000.pgn \
+  -recover
+
+  

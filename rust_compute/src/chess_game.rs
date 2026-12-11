@@ -4,7 +4,6 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 use std::sync::Arc;
 use std::thread;
-use std::time::{ Duration };
 
 use crate::bishop_mask::*;
 use crate::rook_mask::*;
@@ -16,7 +15,7 @@ use crate::nnue_network::*;
 use crate::search_command::*;
 use std::sync::OnceLock;
 
-pub const MAX_DEPTH: i8 = 35;
+pub const MAX_DEPTH: i8 = 63;
 
 // When a thread finishes, if it exceeds the time, it will send the 
 // termination signal to the other threads.
@@ -33,7 +32,7 @@ pub const MATE_THRESHOLD: i16 = MATE_VALUE - ((MAX_DEPTH * 2) as i16);
 pub const MAX_HISTORY: i32 = 16_384;
 
 // Max Game Moves
-pub const MAX_GAME_MOVES: usize = 256;
+pub const MAX_GAME_MOVES: usize = 1024;
 
 // Model path
 pub const MODEL_PATH: &str = "nnue-training/nnue_weights.bin";
@@ -44,7 +43,10 @@ pub fn recommended_cache_mb(threads: usize, time_limit_secs: u64) -> usize {
     const MAX_CACHE_MB: usize = 1024;
 
     // ~16 MB per thread per second of search time
-    let raw_mb = threads * time_limit_secs as usize * 16;
+     let raw_mb = threads
+        .max(1)
+        .saturating_mul(time_limit_secs as usize)
+        .saturating_mul(16);
 
     // Clamp between 16 MB and 1024 MB
     let clamped = raw_mb.clamp(MIN_CACHE_MB, MAX_CACHE_MB);
@@ -99,50 +101,60 @@ pub struct ChessGame {
 #[pymethods]
 impl ChessGame {
     #[new]
-    #[pyo3(signature = (thread_count = 1, search_time_limit = 10))]
-    fn new(thread_count: usize, search_time_limit: u64) -> Self {
-        Self::init(thread_count, search_time_limit)
+    #[pyo3(signature = (thread_count = 8, search_time_limit = 10, hash_mb = None))]
+    fn new(thread_count: usize, search_time_limit: u64, hash_mb: Option<usize>) -> Self {
+        match hash_mb {
+            Some(mb) => Self::init_with_hash(thread_count, mb, search_time_limit),
+            None => Self::init(thread_count, search_time_limit),
+        }
     }
 
     pub fn update_workers<'py>(
-        &self, 
-        py: Python<'py>, 
-        uci_move: String
+        &self,
+        py: Python<'py>,
+        uci_move: String,
     ) -> PyResult<Bound<'py, PyString>> {
         self.update_workers_rust(uci_move);
         Ok(PyString::new(py, ""))
     }
 
+    #[pyo3(signature = (time_limit_ms = None))]
     pub fn compute_next_move<'py>(
-        &self, 
-        py: Python<'py>
+        &self,
+        py: Python<'py>,
+        time_limit_ms: Option<u64>,
     ) -> PyResult<Bound<'py, PyString>> {
-        let best_move = self.compute_next_move_rust(self.search_time_limit * 1000);
+        let budget_ms = time_limit_ms.unwrap_or(self.search_time_limit * 1000);
+        let best_move = self.compute_next_move_rust(budget_ms);
         Ok(PyString::new(py, &best_move))
     }
 }
 
 impl ChessGame {
-    // Pure Rust constructor (usable by both Python and UCI)
+    // Python-friendly constructor (estimates cache from expected move time)
     pub fn init(thread_count: usize, search_time_limit: u64) -> Self {
-        // Init Attack Tables
-        init_attack_tables();
-
         let thread_count = thread_count.max(1);
         let search_time_limit = search_time_limit.max(1);
         let cache_mb = recommended_cache_mb(thread_count, search_time_limit);
+        Self::init_with_hash(thread_count, cache_mb, search_time_limit)
+    }
 
-        // 1. Load 25MB packed NNUE matrix once onto the heap via shared OnceLock
+    // Exact UCI constructor (honors `setoption name Hash` and `Threads` directly)
+    pub fn init_with_hash(thread_count: usize, hash_mb: usize, default_time_limit: u64) -> Self {
+        init_attack_tables();
+
+        let thread_count = thread_count.max(1);
+        let cache_mb = hash_mb.max(1);
+        let search_time_limit = default_time_limit.max(1);
+
         let _nnue_network: &'static NnueNetwork = load_eval_nnue(MODEL_PATH)
             .expect("Catastrophic Initializer Failure: Could not load NNUE model file matrices");
 
-        // 2. Load 8.08KB L1 volatility classifier once onto the heap via shared OnceLock
         let _l1_classifier: &'static L1Classifier = load_l1_classifier(CLASSIFIER_MODEL_PATH)
             .expect("Catastrophic Initializer Failure: Could not load L1Classifier model file");
 
-        // 3. Transposition Tables
         let _transposition_table = Arc::new(TranspositionTable::new(cache_mb));
-
+        
         // 4. Create a Fleet of Workers to maintain in between
         let mut worker_channels = Vec::with_capacity(thread_count);
         let stop_signal = Arc::new(AtomicBool::new(false));
@@ -185,13 +197,16 @@ impl ChessGame {
                             // Incrementally update the worker's internal state/NNUE accumulators
                             search_worker.process_move(uci_move);
                         }
-                        SearchCommand::StartSearch { age } => {
+                        SearchCommand::StartSearch { age, hard_budget_ms } => {
                             let (thread_best_move, nodes_processed, thread_id) =
-                                search_worker.root_search(age);
+                                search_worker.root_search(age, hard_budget_ms);
 
-                            let _ = main_sender_clone.send(
-                                WorkerSearchResult { nodes_processed, thread_best_move, thread_id }
-                            );
+                            let _ = main_sender_clone.send(WorkerSearchResult {
+                                nodes_processed,
+                                thread_best_move,
+                                thread_id,
+                                age,
+                            });
                         }
                     }
                 }
@@ -235,37 +250,59 @@ impl ChessGame {
             });
         }
     }
+    
+    pub fn compute_next_move_rust(&self, hard_budget_ms: u64) -> String {
+        let engine_age_reference = self.search_age.fetch_add(1, Ordering::SeqCst) + 1;
+        let expected_age = (engine_age_reference & 0x7F) as i8;
 
-    // Accepts dynamic millisecond budget from UCI `go` (or falls back to self.search_time_limit * 1000)
-    pub fn compute_next_move_rust(&self, time_limit_ms: u64) -> String {
-        let engine_age_reference = self.search_age.fetch_add(1, Ordering::Relaxed) + 1;
-        self.stop_signal.store(false, Ordering::Relaxed);
+        // Drain any leftover results from an aborted search before starting
+        while self.search_result_channel.try_recv().is_ok() {}
+
+        // Full memory barrier ensures every worker sees stop_signal == false immediately
+        self.stop_signal.store(false, Ordering::SeqCst);
 
         for tx in &self.worker_channels {
             let _ = tx.send(SearchCommand::StartSearch {
-                age: engine_age_reference as i8,
+                age: expected_age,
+                hard_budget_ms,
             });
         }
 
-        // Millisecond precision timer (crucial for Fastchess `10+0.1` or `120+1` clocks!)
-        let stop_signal_clone = Arc::clone(&self.stop_signal);
-        let search_age_clone = Arc::clone(&self.search_age);
-
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(time_limit_ms));
-            if search_age_clone.load(Ordering::Relaxed) == engine_age_reference {
-                stop_signal_clone.store(true, Ordering::Relaxed);
-            }
-        });
-
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(hard_budget_ms);
         let mut best_move = String::new();
-        for _ in 0..self.thread_count {
-            if let Ok(result) = self.search_result_channel.recv() {
-                if result.thread_id == 0 {
-                    best_move = parse_uci(result.thread_best_move);
+        let mut received = 0;
+
+        while received < self.thread_count {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                self.stop_signal.store(true, Ordering::SeqCst);
+                if let Ok(result) = self.search_result_channel.recv() {
+                    if result.age != expected_age {
+                        continue;
+                    }
+                    if result.thread_id == 0 {
+                        best_move = parse_uci(result.thread_best_move);
+                    }
+                    received += 1;
+                }
+            } else {
+                match self.search_result_channel.recv_timeout(remaining) {
+                    Ok(result) => {
+                        if result.age != expected_age {
+                            continue;
+                        }
+                        if result.thread_id == 0 {
+                            best_move = parse_uci(result.thread_best_move);
+                        }
+                        received += 1;
+                    }
+                    Err(_) => {
+                        self.stop_signal.store(true, Ordering::SeqCst);
+                    }
                 }
             }
         }
+
         best_move
     }
 

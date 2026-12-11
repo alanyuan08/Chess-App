@@ -25,6 +25,7 @@ use crate::chess_game::ChessGame;
 #[pymodule]
 fn rust_compute(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(integration::compute_volatility_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(integration::compute_volatility_batch_qsearch, m)?)?;
     m.add_class::<ChessGame>()?;
 
     Ok(())

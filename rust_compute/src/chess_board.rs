@@ -909,10 +909,10 @@ impl ChessBoard {
         let l1_weights = &self.l1_classifier.l1_weights;
         let l1_biases = &self.l1_classifier.l1_biases;
 
-        let mut hidden = [0i32; 16];
+        let mut hidden = [0i32; 32];
 
-        // Hidden Layer 1: 512 -> 16 (scale 128 * scale 32 = scale 4096 -> >> 7 -> scale 32)
-        for neuron in 0..16 {
+        // Hidden Layer 1: 512 -> 32 (scale 128 * scale 32 = scale 4096 -> >> 7 -> scale 32)
+        for neuron in 0..32 {
             let weights = &l1_weights[neuron];
             let mut sum = l1_biases[neuron];
 
@@ -924,11 +924,11 @@ impl ChessBoard {
             hidden[neuron] = (sum >> 7).clamp(0, 32);
         }
 
-        // Output Layer: 16 -> 1 (scale 32 * scale 32 = scale 1024)
+        // Output Layer: 32 -> 1 (scale 32 * scale 32 = scale 1024)
         let output_weights = &self.l1_classifier.output_weights;
         let mut logit = self.l1_classifier.output_bias;
 
-        for i in 0..16 {
+        for i in 0..32 {
             logit += hidden[i] * (output_weights[i] as i32);
         }
 
@@ -943,8 +943,8 @@ impl ChessBoard {
         
         // Grab current accumulator frame using explicit slice indexing
         let current_frame = &mut accumulators.moves[self.ply];
-        let target_white: &mut [i16; 256] = &mut current_frame.white;
-        let target_black: &mut [i16; 256] = &mut current_frame.black;
+        let target_white: &mut [i16; 512] = &mut current_frame.white;
+        let target_black: &mut [i16; 512] = &mut current_frame.black;
 
         // Reset accumulation tracks to a perfectly clean, quiet baseline
         target_white.fill(0);
@@ -1376,6 +1376,23 @@ impl ChessBoard {
         }
 
         capture_gain[0]
+    }
+
+    #[inline]
+    pub fn see_move(&self, forward_move: ForwardMove) -> i16 {
+        let attacker_piece = self.mailbox[forward_move.start_sq as usize];
+        let victim_piece = if forward_move.move_type == MoveFlag::ENPASSANT {
+            BoardPiece::WPAWN
+        } else {
+            self.mailbox[forward_move.end_sq as usize]
+        };
+
+        self.see(
+            forward_move.start_sq,
+            forward_move.end_sq,
+            piece_value(attacker_piece),
+            piece_value(victim_piece),
+        )
     }
 
     /// Pure material evaluation from the side-to-move's perspective (100/300/300/500/900).

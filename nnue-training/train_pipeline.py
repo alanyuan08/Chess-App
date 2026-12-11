@@ -24,7 +24,7 @@ SCALE_MAX = 1.0                # Bounded Clipped ReLU limit
 # --- Step-Based Architecture Configuration ---
 # Auto-calculate exact step parameters from compiled files
 BATCH_SIZE = 8192
-TOTAL_EPOCHS = 30  
+TOTAL_EPOCHS = 40  
 
 # Mixed Data Sets
 CLEAN_DATASET_DIR = "./balanced_shards" 
@@ -81,26 +81,42 @@ class AggressiveMemoryCleanup(keras.callbacks.Callback):
 
 class SmoothPositionDecayCallback(keras.callbacks.Callback):
     """
-    Smoothly ramps `decay_strength` from 0.0 (100% natural data) to 1.0 (full bell-curve decay)
-    after an initial warmup phase, and reports live keep rates across key centipawn ranges.
+    Holds 100% natural data through Epoch 4 (`warmup_epochs=4`), begins ramping
+    `decay_strength` on Epoch 5, and aggressively prunes decisive/extreme blowouts
+    while preserving a 1.5% tail floor for endgame fortresses and zugzwang.
     """
-    def __init__(self, decay_strength_var, scale_cp=360.0, warmup_epochs=3, decay_epochs=15, verbose=1):
+    def __init__(
+        self,
+        decay_strength_var,
+        scale_cp=260.0,
+        power=4.0,
+        tail_floor=0.015,
+        warmup_epochs=4,   # Epochs 1..4 at strength 0.0; ramp starts on Epoch 5 (index 4)
+        decay_epochs=12,
+        verbose=1,
+    ):
         super().__init__()
         self.decay_strength_var = decay_strength_var
         self.scale_cp = scale_cp
+        self.power = power
+        self.tail_floor = tail_floor
         self.warmup_epochs = warmup_epochs
         self.decay_epochs = decay_epochs
         self.verbose = verbose
 
     def _keep_rate(self, cp, strength):
-        base_curve = 1.0 / (1.0 + (cp / self.scale_cp) ** 2)
+        base_curve = self.tail_floor + (1.0 - self.tail_floor) / (
+            1.0 + (cp / self.scale_cp) ** self.power
+        )
         return 1.0 - strength * (1.0 - base_curve)
 
     def on_epoch_begin(self, epoch, logs=None):
+        # Epoch 1..4 (epoch 0..3): strength = 0.0
+        # Epoch 5 (epoch 4): ramp begins
         if epoch < self.warmup_epochs:
             strength = 0.0
         else:
-            strength = min((epoch - self.warmup_epochs) / max(self.decay_epochs, 1), 1.0)
+            strength = min((epoch - self.warmup_epochs + 1) / max(self.decay_epochs, 1), 1.0)
 
         self.decay_strength_var.assign(strength)
 
@@ -231,65 +247,99 @@ class StockfishNNUE(Model):
 # =========================================================================
 class NewbobLearningRateScheduler(keras.callbacks.Callback):
     """
-    Classic Chess NNUE Newbob Learning Rate Scheduler.
+    Curriculum-Aware NNUE Newbob Learning Rate Scheduler.
+    Holds `initial_lr` steady while `SmoothPositionDecayCallback` ramps up,
+    then decays LR by `decay_factor` when `val_close_position_error` plateaus.
     """
-    def __init__(self, initial_lr=1.0e-3, decay_factor=0.5, threshold=1.0e-4, min_lr=5.0e-5, verbose=1):
+    def __init__(
+        self,
+        initial_lr=1.0e-3,
+        decay_factor=0.5,
+        threshold=0.15,
+        min_lr=1.0e-5,
+        start_decay_epoch=8,
+        patience=2,
+        monitor="val_close_position_error",
+        verbose=1,
+    ):
         super().__init__()
         self.initial_lr = initial_lr
         self.decay_factor = decay_factor
-        self.threshold = threshold  
+        self.threshold = threshold
         self.min_lr = min_lr
+        self.start_decay_epoch = start_decay_epoch
+        self.patience = patience
+        self.monitor = monitor
         self.verbose = verbose
-        
-        self.best_loss = np.inf
+
+        self.best_metric = np.inf
         self.current_lr = initial_lr
+        self.wait = 0
 
     def on_train_begin(self, logs=None):
         if hasattr(self.model.optimizer, "learning_rate"):
             self.model.optimizer.learning_rate.assign(self.initial_lr)
             self.current_lr = self.initial_lr
         if self.verbose > 0:
-            print(f"\n[Newbob] Training initiated. Initial learning rate configured to: {self.current_lr}")
+            print(f"\n[Newbob] Training initiated. Initial LR: {self.current_lr:.1e} (LR decay locked until Epoch {self.start_decay_epoch + 1})")
 
     def on_epoch_end(self, epoch, logs=None):
         logs = logs or {}
-        val_loss = logs.get("val_loss")
+        metric_val = logs.get(self.monitor)
 
-        if val_loss is None:
+        if metric_val is None:
             if self.verbose > 0:
-                print(f"\n[Newbob Warning] 'val_loss' not found in logs for epoch {epoch + 1}. Skipping step.")
+                print(f"\n[Newbob Warning] '{self.monitor}' not found in logs for epoch {epoch + 1}. Skipping step.")
             return
 
-        if self.best_loss == np.inf:
-            self.best_loss = val_loss
+        # Track best metric continuously, but do not decay LR while curriculum is still ramping
+        if (epoch + 1) <= self.start_decay_epoch:
+            if metric_val < self.best_metric:
+                self.best_metric = metric_val
             if self.verbose > 0:
-                print(f"\n[Newbob] Baseline validation loss established: {self.best_loss:.6f}")
+                print(
+                    f"\n[Newbob Warmup/Ramp] Epoch {epoch + 1}/{self.start_decay_epoch}: "
+                    f"{self.monitor}={metric_val:.4f} (Best={self.best_metric:.4f}). Holding LR at {self.current_lr:.1e}"
+                )
             return
 
-        improvement = self.best_loss - val_loss
+        improvement = self.best_metric - metric_val
 
         if improvement > self.threshold:
-            self.best_loss = val_loss
+            self.best_metric = metric_val
+            self.wait = 0
             if self.verbose > 0:
-                print(f"\n[Newbob] Validation loss improved by {improvement:.6f} (Threshold: {self.threshold}). "
-                      f"New best loss: {self.best_loss:.6f}. Keeping LR: {self.current_lr:.1e}")
+                print(
+                    f"\n[Newbob] {self.monitor} improved by {improvement:.4f} (Threshold: {self.threshold}). "
+                    f"New best: {self.best_metric:.4f}. Keeping LR: {self.current_lr:.1e}"
+                )
         else:
-            old_lr = self.current_lr
-            new_lr = old_lr * self.decay_factor
-
-            if new_lr < self.min_lr:
-                new_lr = self.min_lr
+            self.wait += 1
+            if self.wait < self.patience:
                 if self.verbose > 0:
-                    print(f"\n[Newbob] Plateau detected, but learning rate is locked at min_lr boundary: {self.min_lr:.1e}")
+                    print(
+                        f"\n[Newbob Wait] Improvement ({improvement:.4f}) <= threshold ({self.threshold}). "
+                        f"Patience {self.wait}/{self.patience}. Keeping LR: {self.current_lr:.1e}"
+                    )
+                return
+
+            self.wait = 0
+            old_lr = self.current_lr
+            new_lr = max(old_lr * self.decay_factor, self.min_lr)
+
+            if new_lr >= old_lr:
+                if self.verbose > 0:
+                    print(f"\n[Newbob] Plateau detected, LR locked at min_lr boundary: {self.min_lr:.1e}")
             else:
                 self.current_lr = new_lr
                 if hasattr(self.model.optimizer, "learning_rate"):
                     self.model.optimizer.learning_rate.assign(self.current_lr)
-                
+
                 if self.verbose > 0:
-                    print(f"\n[Newbob Plateau] Loss improvement ({improvement:.6f}) failed to clear threshold ({self.threshold}). "
-                          f"Decaying learning rate from {old_lr:.1e} to {self.current_lr:.1e}")
-    
+                    print(
+                        f"\n[Newbob Plateau] {self.monitor} stalled ({improvement:.4f} <= {self.threshold}) for {self.patience} epochs. "
+                        f"Decaying LR from {old_lr:.1e} to {self.current_lr:.1e}"
+                    )
 
 # --- Export NNUE Weights for Rust ---
 def export_dense_nnue_for_rust(model, file_path="model.nnue"):
@@ -360,9 +410,9 @@ def centipawn_probability_mse_loss(y_true, y_pred):
     y_true_prob = keras.ops.sigmoid(y_true_float * scale_factor)
     y_pred_prob = keras.ops.sigmoid(y_pred_float * scale_factor)
     
-    # Calculate MSE on the probability landscape using stable continuous operations
-    loss = keras.ops.square(y_true_prob - y_pred_prob)
-    return keras.ops.mean(loss)
+    # 2.5 exponent for sharper tactical/positional precision
+    diff = keras.ops.abs(y_true_prob - y_pred_prob) + 1e-7
+    return keras.ops.mean(keras.ops.power(diff, 2.5))
 
 def close_position_error_all(y_true, y_pred):
     """
@@ -470,7 +520,10 @@ def train_nnue_on_fens():
     def vectorized_batch_filter(features, targets):
         # targets shape: (BATCH_SIZE, 1) -> abs_y shape: (BATCH_SIZE,)
         abs_y = tf.abs(tf.squeeze(targets, axis=-1))
-        base_curve = 1.0 / (1.0 + tf.square(abs_y / 360.0))
+
+        # Matches SmoothPositionDecayCallback (scale_cp=260.0, power=4.0, tail_floor=0.015):
+        # At Strength=1.00: ~100cp=0.98 | ~225cp=0.65 | ~400cp=0.16 | ~750cp=0.029
+        base_curve = 0.015 + 0.985 / (1.0 + tf.pow(abs_y / 260.0, 4.0))
         keep_prob = 1.0 - decay_strength * (1.0 - base_curve)
         mask = tf.random.uniform(tf.shape(keep_prob)) < keep_prob
 
@@ -526,7 +579,7 @@ def train_nnue_on_fens():
     checkpoint_cb = keras.callbacks.ModelCheckpoint(
         filepath=checkpoint_path,
         monitor='val_loss',
-        save_best_only=False,
+        save_best_only=True,
         verbose=1
     )
 
@@ -534,15 +587,17 @@ def train_nnue_on_fens():
 
     newbob_callback = NewbobLearningRateScheduler(
         initial_lr=1.0e-3,
-        decay_factor=0.5, 
-        threshold=1.0e-4, 
+        decay_factor=0.5,
+        threshold=0.15,
         min_lr=1.0e-5,
-        verbose=1
+        start_decay_epoch=8,
+        patience=2,
+        monitor="val_close_position_error",
+        verbose=1,
     )
 
     smooth_decay_cb = SmoothPositionDecayCallback(
         decay_strength_var=decay_strength,
-        scale_cp=360.0,
         warmup_epochs=3,
         decay_epochs=15,
         verbose=1

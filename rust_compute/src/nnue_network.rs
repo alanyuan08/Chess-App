@@ -74,13 +74,13 @@ impl NnueNetwork {
 #[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
 #[derive(Clone, Copy, Debug)]
 pub struct L1Classifier {
-    // Hidden Layer 1 (512 -> 16): 16 * 512 bytes = 8,192 bytes (64 cache lines on aarch64)
-    pub l1_weights: [[i8; 512]; 16],
+    // Hidden Layer 1 (512 -> 32): 32 * 512 bytes = 8,192 bytes (64 cache lines on aarch64)
+    pub l1_weights: [[i8; 512]; 32],
     // 16 * 4 bytes = 64 bytes
-    pub l1_biases: [i32; 16],
+    pub l1_biases: [i32; 32],
 
-    // Output Layer (16 -> 1): 16 bytes + 4 bytes = 20 bytes
-    pub output_weights: [i8; 16],
+    // Output Layer (32 -> 1): 32 bytes + 4 bytes = 36 bytes
+    pub output_weights: [i8; 32],
     pub output_bias: i32,
 }
 
