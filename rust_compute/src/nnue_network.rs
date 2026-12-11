@@ -70,6 +70,58 @@ impl NnueNetwork {
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", repr(C, align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
+#[derive(Clone, Copy, Debug)]
+pub struct L1Classifier {
+    // Hidden Layer 1 (512 -> 32): 32 * 512 bytes = 8,192 bytes (64 cache lines on aarch64)
+    pub l1_weights: [[i8; 512]; 32],
+    // 16 * 4 bytes = 64 bytes
+    pub l1_biases: [i32; 32],
+
+    // Output Layer (32 -> 1): 32 bytes + 4 bytes = 36 bytes
+    pub output_weights: [i8; 32],
+    pub output_bias: i32,
+}
+
+impl L1Classifier {
+    pub fn load_from_file(path: &str) -> std::io::Result<Box<Self>> {
+        let file = File::open(path)?;
+        let mut reader = BufReader::new(file);
+
+        // Safe zeroed heap allocation matching struct cache alignment
+        let mut classifier_box = unsafe {
+            let layout = std::alloc::Layout::new::<Self>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut Self;
+            if ptr.is_null() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "Failed to allocate heap space for L1Classifier",
+                ));
+            }
+            Box::from_raw(ptr)
+        };
+
+        // --- SAFE SEQUENTIAL FIELD READING ---
+        unsafe {
+            let mut read_field = |ptr: *mut u8, elements_count: usize, element_size: usize| -> std::io::Result<()> {
+                let byte_slice = std::slice::from_raw_parts_mut(ptr, elements_count * element_size);
+                reader.read_exact(byte_slice)
+            };
+
+            // 1. Hidden Layer 1 (512 -> 16)
+            read_field(&mut classifier_box.l1_weights as *mut _ as *mut u8, 16 * 512, 1)?;
+            read_field(&mut classifier_box.l1_biases as *mut _ as *mut u8, 16, 4)?;
+
+            // 2. Output Layer (16 -> 1)
+            read_field(classifier_box.output_weights.as_mut_ptr() as *mut u8, 16, 1)?;
+            read_field(&mut classifier_box.output_bias as *mut i32 as *mut u8, 1, 4)?;
+        }
+
+        Ok(classifier_box)
+    }
+}
+
 /// The runtime container holding the current calculation buffers.
 /// Allocated once per search thread to prevent runtime overhead.
 #[cfg_attr(target_arch = "aarch64", repr(C, align(128)))]

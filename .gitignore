@@ -5,6 +5,8 @@ build/
 .venv
 .tf_venv
 **/target
+fastchess
+fastchess_repo
 nnue-training/*.csv
 nnue-training/*.bin
 nnue-training/*.keras
@@ -14,7 +16,9 @@ nnue-training/balanced_shards/*
 nnue-training/data_mirrored/*
 nnue-training/data_dedup_mixed/*
 nnue-training/production_shards/*
-nnue-training/processed_shards/*
+nnue-training/processed_shards/* 
 nnue-training/temp_*/*
 profile.json.gz
 performance.bin
+*.pgn
+*.epd**/UHO_Lichess_4852_v1.epd

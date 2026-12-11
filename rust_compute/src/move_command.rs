@@ -17,6 +17,17 @@ impl ForwardMove {
         move_type: MoveFlag::NULL,
         pv_score: 0,
     };
+
+    #[inline(always)]
+    pub fn is_quiet(&self) -> bool {
+        matches!(
+            self.move_type,
+            MoveFlag::MOVE
+                | MoveFlag::PAWNOPENMOVE
+                | MoveFlag::QUEENSIDECASTLE
+                | MoveFlag::KINGSIDECASTLE
+        )
+    }
 }
 
 // Custom PartialEq to exclude pv_score from equality checks
@@ -151,13 +162,19 @@ pub enum BoardPiece {
     BKING = 12,
 }
 
+pub const TIER_BONUS: [i16; 2] = [-10_000, 10_000];
+
 impl BoardPiece {
     /// Maps the BoardPiece enum to a 0..11 integer matching your Python layout.
     /// Panic-free optimization since we filter out NONE at call sites.
     #[inline(always)]
     pub fn to_nnue_type(self) -> u8 {
-        debug_assert!(self != BoardPiece::NONE);
         (self as u8) - 1
+    }
+
+    #[inline(always)]
+    pub fn to_victim_type(self) -> u8 {
+        self.to_nnue_type() % 6
     }
 }
 

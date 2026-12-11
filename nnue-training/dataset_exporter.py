@@ -33,15 +33,12 @@ PIECE_MAP = {
     'p': 6, 'b': 7, 'n': 8, 'r': 9, 'q': 10, 'k': 11
 }
 
-NUM_WORKERS = 5
+NUM_WORKERS = 6
 
 # --- DIRECTORY PATH AUTO-RESOLUTION ---
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__)) if '__file__' in locals() else os.getcwd()
 BINARY_OUTPUT_DIR = os.path.join(SCRIPT_DIR, "processed_shards")
 INPUT_DIR = "data"
-
-# Compute Attack Tables
-rust_compute.init_attack_tables()
 
 # The 32-bucket coordinate mapping layout array with strict horizontal mirroring.
 KING_BUCKET_MAP = [
@@ -54,6 +51,29 @@ KING_BUCKET_MAP = [
     24, 25, 26, 27,   27, 26, 25, 24,
     28, 29, 30, 31,   31, 30, 29, 28
 ]
+
+def canonicalize_board_white_and_mirror(
+    board: chess.Board, white_rel_score: float
+) -> tuple[chess.Board, float]:
+    """
+    Canonicalizes a validated standard-chess board using native python-chess transforms:
+    1. If Black to move, calls `board.mirror()` so `board.turn == chess.WHITE` and negates score.
+    2. If White's king is on files 0..3 (A..D), calls `board.transform(chess.flip_horizontal)`
+       to normalize onto files 4..7 (E..H) — naturally leaving `e1` (file 4) castling boards untouched.
+    """
+    score = white_rel_score
+
+    # Step 1: Normalize to White-to-move (vertical flip + color swap)
+    if board.turn == chess.BLACK:
+        board = board.mirror()
+        score = -score
+
+    # Step 2: Normalize left-wing positions (files 0..3) onto files 4..7
+    w_king_sq = board.king(chess.WHITE)
+    if w_king_sq is not None and chess.square_file(w_king_sq) < 4:
+        board = board.transform(chess.flip_horizontal)
+
+    return board, score
 
 def parse_fen_to_features(fen_string):
     """
@@ -198,7 +218,6 @@ def parse_fen_to_features(fen_string):
     else:
         return white_perspective_indices, black_perspective_indices
 
-
 def is_invalid_training_row(depth_val: int, knodes: int) -> bool:
     """
     Elite Quality Gate for Middlegame Positions (> 8 Pieces).
@@ -260,16 +279,22 @@ def run_parquet_cleaning_pass(
 ) -> int:
     """
     Processes a single raw Parquet file in 65,536-row batches using vectorized
-    Pandas pre-filters + multi-threaded Rust 30-cp NNUE qsearch validation.
+    Pandas pre-filters, canonical White-to-move + horizontal-mirror normalization,
+    and multi-threaded Rust 50-cp NNUE/material qsearch validation.
     """
-    rust_compute.init_attack_tables()
-
-    base_name = os.path.splitext(os.path.basename(file_path))
+    base_name = os.path.splitext(os.path.basename(file_path))[0]
     parquet_file = pq.ParquetFile(file_path)
 
     batch_records = []
     local_shard_counter = 0
     file_processed_count = 0
+
+    NNUE_MODEL_PATH = os.path.abspath(
+        os.path.join(SCRIPT_DIR, "..", "nnue-training", "nnue_weights.bin")
+    )
+    L1_CLASSIFER_PATH = os.path.abspath(
+        os.path.join(SCRIPT_DIR, "..", "nnue-training", "nnue_q_search_weights.bin")
+    )
 
     for pyarrow_batch in parquet_file.iter_batches(
         batch_size=65536, columns=["fen", "cp", "depth", "mate", "knodes"]
@@ -327,16 +352,16 @@ def run_parquet_cleaning_pass(
 
         active_pawn_scores = np.where(is_mate_row, mate_scores, cp_scores)
 
-        # 3. Terminal State Gate (Check / Stalemate / Insufficient Material)
+        # 3. Canonical Normalization (White-to-move + File 4+ Horizontal Mirror) & Terminal Gate
         candidate_fens = []
         candidate_boards = []
         candidate_scores = []
         candidate_depths = []
 
-        for fen_str, score, depth_val in zip(
+        for raw_fen, score, depth_val in zip(
             chunk_df["fen"].tolist(), active_pawn_scores.tolist(), depth_arr.tolist()
         ):
-            board = chess.Board(fen_str)
+            board = chess.Board(raw_fen)
 
             # 1. Standard-chess piece count limits (blocks 35-piece stress-test mazes)
             if (
@@ -358,47 +383,50 @@ def run_parquet_cleaning_pass(
             ):
                 continue
 
-            candidate_fens.append(fen_str)
+            # 3. Canonicalize valid board to White-to-move + right-wing (files 4..7)
+            canon_board, canon_score = canonicalize_board_white_and_mirror(board, score)
+            canon_fen = canon_board.fen()
+
+            candidate_fens.append(canon_fen)
             candidate_boards.append(board)
-            candidate_scores.append(score)
+            candidate_scores.append(canon_score)
             candidate_depths.append(int(depth_val))
 
         if not candidate_fens:
             continue
 
-        # 4. Batched Rust 50-cp NNUE Q-Search Safety Gate
-        NNUE_MODEL_PATH = os.path.abspath(
-            os.path.join(SCRIPT_DIR, "..", "nnue-training", "nnue_weights.bin")
-        )
-
-        # Inside run_parquet_cleaning_pass:
-        unsafe_flags = rust_compute.is_unsafe_batch(
-            candidate_fens, NNUE_MODEL_PATH
-        )
+        # 4. Batched Rust 50-cp Q-Search Safety Gate
+        if cut:
+            # Quiet Gate mode: full NNUE q-search detects >= 50 cp tactical/positional swings
+            unsafe_flags = rust_compute.compute_volatility_batch_qsearch(
+                candidate_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH
+            )
+        else:
+            # Main NNUE Value mode: pure-material (100/300/300/500/900) q-search rejects >= 50 cp capture chains
+            unsafe_flags = rust_compute.compute_volatility_batch(
+                candidate_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH
+            )
 
         # 5. Perspective Feature Generation & Shard Batching
-        for fen_str, board, active_pawn_score, depth_val, volatility_target in zip(
+        # Note: `board.turn` is always `chess.WHITE` after canonicalization, so `canon_score`
+        # is already oriented from the side-to-move's perspective.
+        for fen_str, board, active_player_target, depth_val, volatility_target in zip(
             candidate_fens,
             candidate_boards,
             candidate_scores,
             candidate_depths,
             unsafe_flags,
         ):
-            is_black_turn = board.turn == chess.BLACK
-            active_player_target = (
-                -active_pawn_score if is_black_turn else active_pawn_score
-            )
-
             if cut:
-                # Subsample faint-signal positions (< 50 cp) at 20% to save space,
+                # Subsample faint-signal positions (< 50 cp) at 25% to save space,
                 # while keeping 100% of the 50+ cp surge
-                if volatility_target < 1.0 and random.random() >= 0.2:
+                if volatility_target == 0 and random.random() >= 0.25:
                     continue
 
                 active_player_target = volatility_target
             else:
                 # Hard filter for static NNUE training: reject anything in the 50+ cp volatile range
-                if volatility_target >= 1.0:
+                if volatility_target == 1:
                     continue
 
             active_indices, passive_indices = parse_fen_to_features(fen_str)
