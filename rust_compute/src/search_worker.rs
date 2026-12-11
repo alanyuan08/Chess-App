@@ -1499,7 +1499,7 @@ impl SearchWorker {
             // Only generate & test non-capturing checks on q_ply == 0 when within 120 cp of alpha
             search_quiet_checks = is_first_qply && (static_eval + 120 >= alpha);
         } else {
-            best_score = -MATE_VALUE + (q_ply as i16);
+            best_score = -MATE_VALUE + q_ply;
         }
 
         // Generate tactical moves (or all evasions if in check, or all moves to filter quiet checks at q_ply == 0)
@@ -1510,7 +1510,7 @@ impl SearchWorker {
             &mut gen_moves,
             ForwardMove::NULL_MOVE,
             ForwardMove::NULL_MOVE,
-            (q_ply as i16).min(63),
+            q_ply,
             &EMPTY_KILLERS,
             &EMPTY_HISTORY,
             &EMPTY_CAPTURE_HISTORY,
@@ -1552,7 +1552,7 @@ impl SearchWorker {
 
         // Checkmate detection when in check with zero legal evasions
         if king_in_check && legal_moves_played == 0 {
-            return -MATE_VALUE + (q_ply as i16);
+            return -MATE_VALUE + q_ply;
         }
 
         best_score
