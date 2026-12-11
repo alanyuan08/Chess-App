@@ -578,7 +578,7 @@ def train_nnue_on_fens():
     checkpoint_path = "best_chess_nnue.keras"
     checkpoint_cb = keras.callbacks.ModelCheckpoint(
         filepath=checkpoint_path,
-        monitor='val_loss',
+        monitor='val_close_position_error',
         save_best_only=True,
         verbose=1
     )
