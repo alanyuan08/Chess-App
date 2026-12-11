@@ -43,5 +43,8 @@ if __name__ == '__main__':
 	# Create ChessBoard ViewModel
 	chessBoardController = ChessBoardViewModel(chessBoardView, chessGameModel)
 
+	# Precompute the Rust Tables
+	rust_compute.init_attack_tables()
+
 	view.show()
 	app.exec()

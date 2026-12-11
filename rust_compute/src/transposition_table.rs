@@ -119,7 +119,6 @@ pub const SLOTS_PER_BUCKET: usize = 8;
 #[cfg(not(target_arch = "aarch64"))]
 pub const SLOTS_PER_BUCKET: usize = 4;
 
-
 // Dynamically matches CPU architectures to guarantee optimal L1/L2 cache properties.
 #[cfg_attr(target_arch = "aarch64", repr(C, align(128)))] // Apple Silicon (M1-M4) / ARM64
 #[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))] // Standard Intel/AMD x86_64
@@ -206,13 +205,11 @@ impl TranspositionTable {
                 let is_pos_mate = local_score >= MATE_THRESHOLD;
                 let is_neg_mate = local_score <= -MATE_THRESHOLD;
                 local_score = local_score - (is_pos_mate as i16 * ply) + (is_neg_mate as i16 * ply);
-
                 // En Passant Offset
                 const EP_OFFSET_LOOKUP: [i8; 2] = [8, -8];
 
                 let is_ep = (entry.move_type == MoveFlag::ENPASSANT) as i8;
                 let is_white = (entry.end_sq > entry.start_sq) as usize;
-
                 let adjustment = is_ep * EP_OFFSET_LOOKUP[is_white];
                 let capture_sq = (entry.end_sq as i8 + adjustment) as u8;
 
