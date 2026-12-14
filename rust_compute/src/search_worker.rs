@@ -187,63 +187,42 @@ impl SearchWorker {
         total / 3
     }
 
-    /// Main NNUE dataset filter (`cut == False`):
-    /// Uses pure-material `tactical_qsearch` (100/300/300/500/900, zero SEE pruning)
-    /// to detect whether the side to move has a forced >= 50 cp material gain.
-    pub fn compute_volatility_target(&mut self, fen: &str) -> f32 {
-        // 1. Reset per-position traversal & node counters cleanly
-        self.position_stack_len = 0;
-        self.history_index = 0;
-        self.age = self.age.wrapping_add(1);
+    pub fn compute_volatility_target(&mut self, fen: &str, cut: bool) -> Option<f32> {
+    self.position_stack_len = 0;
+    self.history_index = 0;
+    self.age = self.age.wrapping_add(1);
 
-        // 2. Load FEN & refresh self.board_accumulator
-        let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
+    let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
+    let static_a: i16 = self.static_eval().clamp(-MATE_VALUE + 1000, MATE_VALUE - 1000);
 
-        // 3. Pure material baseline (100/300/300/500/900)
-        let static_a: i16 = self.chess_board.material_eval();
+    if cut {
+        // Classifier dataset mode (`cut == true`):
+        // Symmetric dead-zone window [static_a + 40, static_a + 70] centered on 55 cp
+        let alpha = static_a.saturating_add(40);
+        let beta = static_a.saturating_add(70);
+        let q_score = self.quiescence_search(alpha, beta, 0, 0).score;
 
-        // 4. Zero-window pure-material tactical Q-search [static_a + 49, static_a + 50]
-        let alpha = static_a.saturating_add(49);
-        let beta = static_a.saturating_add(50);
+        if q_score <= alpha {
+            Some(0.05) // Clearly quiet (<= 40 cp swing)
+        } else if q_score >= beta {
+            Some(0.95) // Clearly noisy (>= 70 cp swing)
+        } else {
+            None // Drop ambiguous 41..69 cp gray zone
+        }
+    } else {
+        // Main NNUE value dataset mode (`cut == false`):
+        // Fast zero-window scout search at exactly 55 cp [static_a + 54, static_a + 55]
+        let alpha = static_a.saturating_add(54);
+        let beta = static_a.saturating_add(55);
+        let q_score = self.quiescence_search(alpha, beta, 0, 0).score;
 
-        let q_score = self.tactical_qsearch(alpha, beta, 0);
-
-        // 5. Binary target: 1.0 if material swings >= 50 cp, else 0.0
         if q_score >= beta {
-            1.0
+            Some(1.0) // Volatile (>= 55 cp swing) -> reject in Python
         } else {
-            0.0
+            Some(0.0) // Safe (< 55 cp swing) -> keep in Python
         }
     }
-
-    // Quiet Gate dataset target (`cut == True`):
-    /// Uses full NNUE `quiescence_search` to detect if the side to move has a >= 50 cp swing
-    /// relative to `static_eval()`. Returns `1.0` if volatile, else `0.0`.
-    pub fn compute_volatility_target_qsearch(&mut self, fen: &str) -> f32 {
-        // 1. Reset per-position traversal & node counters cleanly
-        self.position_stack_len = 0;
-        self.history_index = 0;
-        self.age = self.age.wrapping_add(1);
-
-        // 2. Load FEN & refresh self.board_accumulator
-        let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
-
-        // 3. Full NNUE static baseline
-        let static_a: i16 = self.static_eval();
-
-        // 4. Zero-window NNUE Q-search [static_a + 49, static_a + 50]
-        let alpha = static_a.saturating_add(49);
-        let beta = static_a.saturating_add(50);
-
-        let q_score = self.quiescence_search(alpha, beta, 0, 0);
-
-        // 5. Binary target: 1.0 if NNUE q-search swings >= 50 cp, else 0.0
-        if q_score.score >= beta {
-            1.0
-        } else {
-            0.0
-        }
-    }
+}
 
     #[inline(always)]
     fn add_history_gravity(entry: &mut i16, bonus: i32) {
@@ -331,9 +310,9 @@ impl SearchWorker {
     fn get_aspiration_delta(score: i16, root_volatility_logit: i32) -> i16 {
         let abs_score = score.saturating_abs();
 
-        // < -1024 = verified quiet state (zero tactical captures -> tighten by -25 cp)
+        // < -1024 = verified quiet state (zero tactical captures -> tighten by -12 cp)
         // > +1024 = verified hanging pieces / tactical tension (widen by +25 cp)
-        let volatility_adj = -((root_volatility_logit < -1024) as i16) * 25
+        let volatility_adj = -((root_volatility_logit < -1024) as i16) * 12
             + ((root_volatility_logit > 1024) as i16) * 25;
 
         35 + ((abs_score > 100) as i16) * 10
@@ -374,7 +353,7 @@ impl SearchWorker {
 
             let mut result = self.negamax(depth, 0, alpha, beta, best_move_overall, true);
 
-            if !result.was_aborted && !self.stop_signal.load(Ordering::Acquire) {
+            if !result.was_aborted && !self.stop_signal.load(Ordering::Relaxed) {
                 while result.score <= alpha || result.score >= beta {
                     if result.score <= alpha {
                         beta = alpha.saturating_add(beta) / 2;
@@ -395,14 +374,14 @@ impl SearchWorker {
                     delta = delta.saturating_mul(2);
                     result = self.negamax(depth, 0, alpha, beta, best_move_overall, true);
 
-                    if result.was_aborted || self.stop_signal.load(Ordering::Acquire) {
+                    if result.was_aborted || self.stop_signal.load(Ordering::Relaxed) {
                         break;
                     }
                 }
             }
 
             // Only commit the new best move and emit UCI `info` when the entire depth finishes cleanly
-            if !self.stop_signal.load(Ordering::Acquire) && !result.was_aborted {
+            if !self.stop_signal.load(Ordering::Relaxed) && !result.was_aborted {
                 if result.best_move != ForwardMove::NULL_MOVE {
                     best_move_overall = result.best_move;
                 }
@@ -426,7 +405,7 @@ impl SearchWorker {
                     );
 
                     if depth >= MAX_DEPTH {
-                        self.stop_signal.store(true, Ordering::SeqCst);
+                        self.stop_signal.store(true, Ordering::Relaxed);
                         break;
                     }
 
@@ -438,7 +417,7 @@ impl SearchWorker {
                     let soft_limit_ms = (hard_budget_ms * soft_pct) / 100;
 
                     if elapsed_ms >= soft_limit_ms {
-                        self.stop_signal.store(true, Ordering::SeqCst);
+                        self.stop_signal.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -1345,7 +1324,7 @@ impl SearchWorker {
             }
 
             // Only generate & test non-capturing checks on q_ply == 0 when within 120 cp of alpha
-            search_quiet_checks = is_first_qply && (static_eval + 120 >= alpha);
+            search_quiet_checks = is_first_qply && (static_eval.saturating_add(120) >= alpha);
         } else {
             best_score = -MATE_VALUE + ply;
         }
@@ -1456,105 +1435,5 @@ impl SearchWorker {
             best_move,
             was_aborted: false,
         }
-    }
-
-    // Pure capture/promotion tactical Q-search mirroring `quiescence_search` check-probe logic:
-    /// - When not in check: stands pat at `material_eval()`, and on `q_ply == 0` when
-    ///   `static_eval + 120 >= alpha`, also generates and searches quiet checking moves.
-    /// - When in check: initializes `best_score = -MATE_VALUE + (q_ply as i16)` and searches ALL legal evasions.
-    pub fn tactical_qsearch(
-        &mut self,
-        mut alpha: i16,
-        beta: i16,
-        q_ply: i16,
-    ) -> i16 {
-        const MAX_TACTICAL_Q_PLY: i16 = 6;
-
-        if q_ply >= MAX_TACTICAL_Q_PLY {
-            return self.chess_board.material_eval();
-        }
-
-         // 2. Three Move Repetition Draw (only check after at least 1 ply has been played)
-        if q_ply > 0 && self.is_three_move_repetition(q_ply) {
-            return 0;
-        }
-
-        let is_first_qply = q_ply == 0;
-        let king_in_check = self.chess_board.is_in_check();
-        let mut best_score;
-        let mut search_quiet_checks = false;
-
-        // 1. Standing Pat (static material eval is skipped when king_in_check is true)
-        if !king_in_check {
-            let static_eval = self.chess_board.material_eval();
-            best_score = static_eval;
-
-            if best_score >= beta {
-                return best_score;
-            }
-            if best_score > alpha {
-                alpha = best_score;
-            }
-
-            // Only generate & test non-capturing checks on q_ply == 0 when within 120 cp of alpha
-            search_quiet_checks = is_first_qply && (static_eval + 120 >= alpha);
-        } else {
-            best_score = -MATE_VALUE + q_ply;
-        }
-
-        // Generate tactical moves (or all evasions if in check, or all moves to filter quiet checks at q_ply == 0)
-        let mut gen_moves = ArrayVec::<ForwardMove, 256>::new();
-        let only_tactical = !king_in_check && !search_quiet_checks;
-
-        self.chess_board.generate_moves(
-            &mut gen_moves,
-            ForwardMove::NULL_MOVE,
-            ForwardMove::NULL_MOVE,
-            q_ply,
-            &EMPTY_KILLERS,
-            &EMPTY_HISTORY,
-            &EMPTY_CAPTURE_HISTORY,
-            &EMPTY_CONT_HISTORY,
-            &EMPTY_CONT_HISTORY,
-            only_tactical,
-            false,
-            false,
-        );
-
-        let mut legal_moves_played = 0u16;
-
-        for forward_move in &gen_moves {
-            // At q_ply == 0 with search_quiet_checks active, skip non-checking quiet moves
-            if search_quiet_checks && forward_move.is_quiet() && !self.chess_board.gives_check(*forward_move) {
-                continue;
-            }
-
-            self.process_forward_move(*forward_move);
-            if self.chess_board.is_previous_player_king_in_check() {
-                self.process_backward_move();
-                continue;
-            }
-            legal_moves_played += 1;
-
-            let score = -self.tactical_qsearch(-beta, -alpha, q_ply + 1);
-            self.process_backward_move();
-
-            if score > best_score {
-                best_score = score;
-                if score > alpha {
-                    alpha = score;
-                    if score >= beta {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Checkmate detection when in check with zero legal evasions
-        if king_in_check && legal_moves_played == 0 {
-            return -MATE_VALUE + q_ply;
-        }
-
-        best_score
     }
 }

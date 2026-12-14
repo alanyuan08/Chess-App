@@ -125,9 +125,9 @@ class L1Classifier(Model):
         self.concat = layers.Concatenate(name="perspective_multiplex")
         hidden_init = keras.initializers.HeNormal(seed=42)
 
-        # Single L1-Resident Hidden Layer: 512 -> 32 -> 1
+        # Single L1-Resident Hidden Layer: 512 -> 16 -> 1
         self.dense2 = layers.Dense(
-            32,
+            16,
             activation=None,
             use_bias=True,
             kernel_initializer=hidden_init,

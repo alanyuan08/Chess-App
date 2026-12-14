@@ -252,14 +252,14 @@ impl ChessGame {
     }
     
     pub fn compute_next_move_rust(&self, hard_budget_ms: u64) -> String {
-        let engine_age_reference = self.search_age.fetch_add(1, Ordering::SeqCst) + 1;
+        let engine_age_reference = self.search_age.fetch_add(1, Ordering::Relaxed) + 1;
         let expected_age = (engine_age_reference & 0x7F) as i8;
 
         // Drain any leftover results from an aborted search before starting
         while self.search_result_channel.try_recv().is_ok() {}
 
         // Full memory barrier ensures every worker sees stop_signal == false immediately
-        self.stop_signal.store(false, Ordering::SeqCst);
+        self.stop_signal.store(false, Ordering::Relaxed);
 
         for tx in &self.worker_channels {
             let _ = tx.send(SearchCommand::StartSearch {
@@ -275,7 +275,7 @@ impl ChessGame {
         while received < self.thread_count {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                self.stop_signal.store(true, Ordering::SeqCst);
+                self.stop_signal.store(true, Ordering::Relaxed);
                 if let Ok(result) = self.search_result_channel.recv() {
                     if result.age != expected_age {
                         continue;
@@ -297,7 +297,7 @@ impl ChessGame {
                         received += 1;
                     }
                     Err(_) => {
-                        self.stop_signal.store(true, Ordering::SeqCst);
+                        self.stop_signal.store(true, Ordering::Relaxed);
                     }
                 }
             }

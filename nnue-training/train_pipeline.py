@@ -579,6 +579,7 @@ def train_nnue_on_fens():
     checkpoint_cb = keras.callbacks.ModelCheckpoint(
         filepath=checkpoint_path,
         monitor='val_close_position_error',
+        mode='min',
         save_best_only=True,
         verbose=1
     )

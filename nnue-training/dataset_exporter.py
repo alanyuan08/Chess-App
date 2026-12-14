@@ -69,8 +69,13 @@ def canonicalize_board_white_and_mirror(
         score = -score
 
     # Step 2: Normalize left-wing positions (files 0..3) onto files 4..7
+    # Queen Side is permanently Left Side / King Side is peramently Right Side. Caslting Rights isn't flipped
     w_king_sq = board.king(chess.WHITE)
-    if w_king_sq is not None and chess.square_file(w_king_sq) < 4:
+    if (
+        w_king_sq is not None
+        and chess.square_file(w_king_sq) < 4
+        and not board.castling_rights
+    ):
         board = board.transform(chess.flip_horizontal)
 
     return board, score
@@ -354,7 +359,6 @@ def run_parquet_cleaning_pass(
 
         # 3. Canonical Normalization (White-to-move + File 4+ Horizontal Mirror) & Terminal Gate
         candidate_fens = []
-        candidate_boards = []
         candidate_scores = []
         candidate_depths = []
 
@@ -388,45 +392,50 @@ def run_parquet_cleaning_pass(
             canon_fen = canon_board.fen()
 
             candidate_fens.append(canon_fen)
-            candidate_boards.append(board)
             candidate_scores.append(canon_score)
             candidate_depths.append(int(depth_val))
 
         if not candidate_fens:
             continue
 
-        # 4. Batched Rust 50-cp Q-Search Safety Gate
+        # 4. Batched Rust 55-cp Q-Search Gate / Classifier Target Generator
+        # Pass `raw_fens` (un-mirrored) so en passant and castling rights remain intact
         if cut:
-            # Quiet Gate mode: full NNUE q-search detects >= 50 cp tactical/positional swings
+            # Classifier training mode (`cut == True`):
+            # Computes dead-zone targets (0.05 <= 40 cp, 0.95 >= 70 cp, -1.0 for 41..69 cp gray zone)
             unsafe_flags = rust_compute.compute_volatility_batch_qsearch(
-                candidate_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH
+                candidate_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH, True
             )
         else:
-            # Main NNUE Value mode: pure-material (100/300/300/500/900) q-search rejects >= 50 cp capture chains
-            unsafe_flags = rust_compute.compute_volatility_batch(
-                candidate_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH
+            # Main NNUE value dataset mode (`cut == False`):
+            # Filters out >= 55 cp swings (returns 1.0 if volatile, 0.0 if safe)
+            unsafe_flags = rust_compute.compute_volatility_batch_qsearch(
+                candidate_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH, False
             )
 
         # 5. Perspective Feature Generation & Shard Batching
         # Note: `board.turn` is always `chess.WHITE` after canonicalization, so `canon_score`
         # is already oriented from the side-to-move's perspective.
-        for fen_str, board, active_player_target, depth_val, volatility_target in zip(
+        for fen_str, active_player_target, depth_val, volatility_target in zip(
             candidate_fens,
-            candidate_boards,
             candidate_scores,
             candidate_depths,
             unsafe_flags,
         ):
             if cut:
-                # Subsample faint-signal positions (< 50 cp) at 25% to save space,
-                # while keeping 100% of the 50+ cp surge
-                if volatility_target == 0 and random.random() >= 0.25:
+                # Skip ambiguous 41..69 cp gray-zone positions (-1.0)
+                if volatility_target < 0.0:
+                    continue
+
+                # Subsample clearly quiet positions (<= 40 cp -> 0.05) at 25% to balance classes,
+                # while keeping 100% of noisy positions (>= 70 cp -> 0.95)
+                if volatility_target <= 0.051 and random.random() >= 0.25:
                     continue
 
                 active_player_target = volatility_target
             else:
-                # Hard filter for static NNUE training: reject anything in the 50+ cp volatile range
-                if volatility_target == 1:
+                # Hard filter for static NNUE training: reject >= 55 cp volatile positions
+                if volatility_target >= 0.50:
                     continue
 
             active_indices, passive_indices = parse_fen_to_features(fen_str)

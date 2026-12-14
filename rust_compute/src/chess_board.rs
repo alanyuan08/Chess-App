@@ -909,10 +909,10 @@ impl ChessBoard {
         let l1_weights = &self.l1_classifier.l1_weights;
         let l1_biases = &self.l1_classifier.l1_biases;
 
-        let mut hidden = [0i32; 32];
+        let mut hidden = [0i32; 16];
 
-        // Hidden Layer 1: 512 -> 32 (scale 128 * scale 32 = scale 4096 -> >> 7 -> scale 32)
-        for neuron in 0..32 {
+        // Hidden Layer 1: 512 -> 16 (scale 128 * scale 32 = scale 4096 -> >> 7 -> scale 32)
+        for neuron in 0..16 {
             let weights = &l1_weights[neuron];
             let mut sum = l1_biases[neuron];
 
@@ -924,11 +924,11 @@ impl ChessBoard {
             hidden[neuron] = (sum >> 7).clamp(0, 32);
         }
 
-        // Output Layer: 32 -> 1 (scale 32 * scale 32 = scale 1024)
+        // Output Layer: 16 -> 1 (scale 32 * scale 32 = scale 1024)
         let output_weights = &self.l1_classifier.output_weights;
         let mut logit = self.l1_classifier.output_bias;
 
-        for i in 0..32 {
+        for i in 0..16 {
             logit += hidden[i] * (output_weights[i] as i32);
         }
 
