@@ -194,10 +194,10 @@ impl ChessBoard {
         if parts[2] != "-" {
             for c in parts[2].chars() {
                 match c {
-                    'K' => self.castling_rights |= 0b0001,
-                    'Q' => self.castling_rights |= 0b0010,
-                    'k' => self.castling_rights |= 0b0100,
-                    'q' => self.castling_rights |= 0b1000,
+                    'K' => self.castling_rights |= WHITE_KINGSIDE,
+                    'Q' => self.castling_rights |= WHITE_QUEENSIDE,
+                    'k' => self.castling_rights |= BLACK_KINGSIDE,
+                    'q' => self.castling_rights |= BLACK_QUEENSIDE,
                     _ => {}
                 }
             }

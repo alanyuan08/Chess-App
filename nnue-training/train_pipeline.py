@@ -24,7 +24,7 @@ SCALE_MAX = 1.0                # Bounded Clipped ReLU limit
 # --- Step-Based Architecture Configuration ---
 # Auto-calculate exact step parameters from compiled files
 BATCH_SIZE = 8192
-TOTAL_EPOCHS = 40  
+TOTAL_EPOCHS = 30  
 
 # Mixed Data Sets
 CLEAN_DATASET_DIR = "./balanced_shards" 

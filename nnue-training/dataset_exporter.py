@@ -358,6 +358,7 @@ def run_parquet_cleaning_pass(
         active_pawn_scores = np.where(is_mate_row, mate_scores, cp_scores)
 
         # 3. Canonical Normalization (White-to-move + File 4+ Horizontal Mirror) & Terminal Gate
+        raw_fens = []
         candidate_fens = []
         candidate_scores = []
         candidate_depths = []
@@ -384,13 +385,16 @@ def run_parquet_cleaning_pass(
                 board.is_check()
                 or board.is_stalemate()
                 or board.is_insufficient_material()
+                or board.has_legal_en_passant()
             ):
                 continue
 
             # 3. Canonicalize valid board to White-to-move + right-wing (files 4..7)
+            # This is used for HalfKA horizontally Mirrored Deduplication
             canon_board, canon_score = canonicalize_board_white_and_mirror(board, score)
             canon_fen = canon_board.fen()
 
+            raw_fens.append(raw_fen)
             candidate_fens.append(canon_fen)
             candidate_scores.append(canon_score)
             candidate_depths.append(int(depth_val))
@@ -400,18 +404,9 @@ def run_parquet_cleaning_pass(
 
         # 4. Batched Rust 55-cp Q-Search Gate / Classifier Target Generator
         # Pass `raw_fens` (un-mirrored) so en passant and castling rights remain intact
-        if cut:
-            # Classifier training mode (`cut == True`):
-            # Computes dead-zone targets (0.05 <= 40 cp, 0.95 >= 70 cp, -1.0 for 41..69 cp gray zone)
-            unsafe_flags = rust_compute.compute_volatility_batch_qsearch(
-                candidate_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH, True
-            )
-        else:
-            # Main NNUE value dataset mode (`cut == False`):
-            # Filters out >= 55 cp swings (returns 1.0 if volatile, 0.0 if safe)
-            unsafe_flags = rust_compute.compute_volatility_batch_qsearch(
-                candidate_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH, False
-            )
+        unsafe_flags = rust_compute.compute_volatility_batch_qsearch(
+            raw_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH, cut
+        )
 
         # 5. Perspective Feature Generation & Shard Batching
         # Note: `board.turn` is always `chess.WHITE` after canonicalization, so `canon_score`
