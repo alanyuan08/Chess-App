@@ -1053,7 +1053,7 @@ impl ChessBoard {
             Side::NONE => panic!("Invalid Game State: active_player cannot be Side::NONE during NNUE accumulator fetching!"),
         };
 
-        // --- STEP 0: ACCUMULATOR MAPPING ---
+        // --- STEP 0: ACCUMULATOR MAPPING (Scale: 128 -> 1.0 == 127) ---
         let (l2_act, l2_opp) = buffer.l2_inputs.split_at_mut(256);
         for i in 0..256 {
             l2_act[i] = active_acc[i].clamp(0, 127) as i8;
@@ -1063,7 +1063,8 @@ impl ChessBoard {
         }
 
         let l2_inputs = &mut buffer.l2_inputs;
-        // --- STEP 2: HIDDEN LAYER 2 (512 -> 32) ---
+
+        // --- STEP 2: HIDDEN LAYER 2 (512 -> 32) | 128 * 64 = 8192 -> >> 6 == 128 ---
         let l3_inputs = &mut buffer.l3_inputs;
         let l2_weights = &self.nnue_network.l2_weights;
         let l2_biases = &self.nnue_network.l2_biases;
@@ -1076,10 +1077,10 @@ impl ChessBoard {
                 sum += (l2_inputs[i] as i32) * (weights[i] as i32);
             }
 
-            l3_inputs[neuron] = (sum >> 7).clamp(0, 127) as i8;
+            l3_inputs[neuron] = (sum >> 6).clamp(0, 127) as i8;
         }
 
-        // --- STEP 3: HIDDEN LAYER 3 (32 -> 32) ---
+        // --- STEP 3: HIDDEN LAYER 3 (32 -> 32) | 128 * 64 = 8192 -> >> 6 == 128 ---
         let l4_inputs = &mut buffer.l4_inputs;
         let l3_weights = &self.nnue_network.l3_weights;
         let l3_biases = &self.nnue_network.l3_biases;
@@ -1092,10 +1093,10 @@ impl ChessBoard {
                 sum += (l3_inputs[i] as i32) * (weights[i] as i32);
             }
 
-            l4_inputs[neuron] = (sum >> 5).clamp(0, 127) as i8;
+            l4_inputs[neuron] = (sum >> 6).clamp(0, 127) as i8;
         }
 
-        // --- STEP 4: OUTPUT LAYER (32 -> 1) ---
+        // --- STEP 4: OUTPUT LAYER (32 -> 1) | 128 * 64 = 8192 ---
         let out_weights = &self.nnue_network.output_weights;
         let mut final_sum = self.nnue_network.output_bias;
 
@@ -1103,8 +1104,8 @@ impl ChessBoard {
             final_sum += (l4_inputs[i] as i32) * (out_weights[i] as i32);
         }
 
-        // --- STEP 5: FINAL OUTPUT SCALING & SHIFT ---
-        ((final_sum * 360) >> 10) as i16
+        // --- STEP 5: FINAL CENTIPAWN OUTPUT SCALING & SHIFT (÷ 8192 * 360) ---
+        ((final_sum * 360) >> 13) as i16
     }
 
     // Progresses the network forward incrementally during move making

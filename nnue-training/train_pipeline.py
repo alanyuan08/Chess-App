@@ -346,7 +346,7 @@ def export_dense_nnue_for_rust(model, file_path="model.nnue"):
     with open(file_path, "wb") as f:
         print("--- Commencing Weight Quantization & Serialization for Rust ---")
         
-        # 1. Accumulator Layer (22532 -> 256)
+        # 1. Accumulator Layer (22532 -> 256) | Scale: 128 (1.0 == 127)
         # Input: Binary (0/1) | Weights: i16 | Bias/Output Accumulator: i32
         acc_layer = model.get_layer("accumulator_layer")
         embedding_weights = acc_layer.get_weights()[0]
@@ -358,35 +358,32 @@ def export_dense_nnue_for_rust(model, file_path="model.nnue"):
         f.write(w1_quant.tobytes())
         print(f"-> Accumulator Layer serialized. Shape: {w1_real.shape} (Weights: i16 / Bias: NONE)")
 
-        # 2. Hidden Layer 2 (256*2 -> 32)
-        # Input: i16 (Clipped from Accumulator) | Weights: i8 | Bias/Output: i32
-        # Shift Right by 7 (>> 7) before clipping to next input scale.
+        # 2. Hidden Layer 2 (256*2 -> 32) | Input: 128, Weight: 64 -> Product: 8192
+        # Rust shifts >> 6 (÷ 64) -> Output scale: 128 (1.0 == 127)
         layer2 = model.get_layer("hidden_layer_2") 
         w2, b2 = layer2.get_weights()
-        w2_quant = np.ascontiguousarray(np.clip(np.round(w2.T * 32.0), -128, 127).astype(np.int8))
-        b2_quant = np.round(b2 * 4096.0).astype(np.int32) 
+        w2_quant = np.ascontiguousarray(np.clip(np.round(w2.T * 64.0), -128, 127).astype(np.int8))
+        b2_quant = np.round(b2 * 8192.0).astype(np.int32) 
         f.write(w2_quant.tobytes())
         f.write(b2_quant.tobytes())
         print(f"-> Hidden Layer 2 serialized. Shape: {w2.shape} (Weights: i8 / Bias: i32) [Rust -> Shift >> 7]")
 
-        # 3. Hidden Layer 3 (32 -> 32)
-        # Input: i16 | Weights: i8 | Bias/Output: i32 
-        # Shift Right by 5 (>> 5) before clipping to next input scale.
+        # 3. Hidden Layer 3 (32 -> 32) | Input: 128, Weight: 64 -> Product: 8192
+        # Rust shifts >> 6 (÷ 64) -> Output scale: 128 (1.0 == 127)
         layer3 = model.get_layer("hidden_layer_3")
         w3, b3 = layer3.get_weights()
-        w3_quant = np.ascontiguousarray(np.clip(np.round(w3.T * 32.0), -128, 127).astype(np.int8))
-        b3_quant = np.round(b3 * 1024.0).astype(np.int32)
+        w3_quant = np.ascontiguousarray(np.clip(np.round(w3.T * 64.0), -128, 127).astype(np.int8))
+        b3_quant = np.round(b3 * 8192.0).astype(np.int32)
         f.write(w3_quant.tobytes())
         f.write(b3_quant.tobytes())
         print(f"-> Hidden Layer 3 serialized. Shape: {w3.shape} (Weights: i8 / Bias: i32) [Rust -> Shift >> 5]")
 
-        # 4. Output Layer (32 -> 1)
-        # Input: i16 | Weights: i8 | Bias/Output: i32 
-        # Shift Right by 5 (>> 5) to get final scaled score.
+        # 4. Output Layer (32 -> 1) | Input: 128, Weight: 64 -> Product: 8192
+        # Rust shifts >> 13 (÷ 8192) -> Final scale: 1.0 * 360
         output_layer = model.get_layer("chess_eval")
         w4, b4 = output_layer.get_weights()
-        w4_quant = np.ascontiguousarray(np.clip(np.round(w4.T * 32.0), -128, 127).astype(np.int8))
-        b4_quant = np.round(b4 * 1024.0).astype(np.int32)
+        w4_quant = np.ascontiguousarray(np.clip(np.round(w4.T * 64.0), -128, 127).astype(np.int8))
+        b4_quant = np.round(b4 * 8192.0).astype(np.int32)
         f.write(w4_quant.tobytes())
         f.write(b4_quant.tobytes())
         print(f"-> Output Layer serialized. Shape: {w4.shape} (Weights: i8 / Bias: i32) [Rust -> Shift >> 10]")

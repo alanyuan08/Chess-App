@@ -188,41 +188,41 @@ impl SearchWorker {
     }
 
     pub fn compute_volatility_target(&mut self, fen: &str, cut: bool) -> Option<f32> {
-    self.position_stack_len = 0;
-    self.history_index = 0;
-    self.age = self.age.wrapping_add(1);
+        self.position_stack_len = 0;
+        self.history_index = 0;
+        self.age = self.age.wrapping_add(1);
 
-    let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
-    let static_a: i16 = self.static_eval().clamp(-MATE_VALUE + 1000, MATE_VALUE - 1000);
+        let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
+        let static_a: i16 = self.static_eval();
 
-    if cut {
-        // Classifier dataset mode (`cut == true`):
-        // Symmetric dead-zone window [static_a + 40, static_a + 70] centered on 55 cp
-        let alpha = static_a.saturating_add(40);
-        let beta = static_a.saturating_add(70);
-        let q_score = self.quiescence_search(alpha, beta, 0, 0).score;
+        if cut {
+            // Classifier dataset mode (`cut == true`):
+            // Symmetric dead-zone window [static_a + 40, static_a + 70] centered on 55 cp
+            let alpha = static_a.saturating_add(40);
+            let beta = static_a.saturating_add(70);
+            let q_score = self.quiescence_search(alpha, beta, 0, 0).score;
 
-        if q_score <= alpha {
-            Some(0.05) // Clearly quiet (<= 40 cp swing)
-        } else if q_score >= beta {
-            Some(0.95) // Clearly noisy (>= 70 cp swing)
+            if q_score <= alpha {
+                Some(0.05) // Clearly quiet (<= 40 cp swing)
+            } else if q_score >= beta {
+                Some(0.95) // Clearly noisy (>= 70 cp swing)
+            } else {
+                None // Drop ambiguous 41..69 cp gray zone
+            }
         } else {
-            None // Drop ambiguous 41..69 cp gray zone
-        }
-    } else {
-        // Main NNUE value dataset mode (`cut == false`):
-        // Fast zero-window scout search at exactly 55 cp [static_a + 54, static_a + 55]
-        let alpha = static_a.saturating_add(54);
-        let beta = static_a.saturating_add(55);
-        let q_score = self.quiescence_search(alpha, beta, 0, 0).score;
+            // Main NNUE value dataset mode (`cut == false`):
+            // Fast zero-window scout search at exactly 55 cp [static_a + 54, static_a + 55]
+            let alpha = static_a.saturating_add(54);
+            let beta = static_a.saturating_add(55);
+            let q_score = self.quiescence_search(alpha, beta, 0, 0).score;
 
-        if q_score >= beta {
-            Some(1.0) // Volatile (>= 55 cp swing) -> reject in Python
-        } else {
-            Some(0.0) // Safe (< 55 cp swing) -> keep in Python
+            if q_score >= beta {
+                Some(1.0) // Volatile (>= 55 cp swing) -> reject in Python
+            } else {
+                Some(0.0) // Safe (< 55 cp swing) -> keep in Python
+            }
         }
     }
-}
 
     #[inline(always)]
     fn add_history_gravity(entry: &mut i16, bonus: i32) {
@@ -910,7 +910,7 @@ impl SearchWorker {
 
         // Futility Pruning (depth <= 2): skip quiet moves that cannot bridge the score deficit to alpha
         let can_fp = can_prune_safely & (depth <= 2);
-        let futility_margin = 90 + (depth as i16) * 80 - (is_super_quiet as i16) * 20;
+        let futility_margin = 80 + (depth as i16) * 70 - (is_super_quiet as i16) * 15;
         let can_static_fp = can_fp && (static_eval + futility_margin <= alpha);
 
         // Late Move Pruning (LMP):
@@ -1351,10 +1351,11 @@ impl SearchWorker {
 
         // 5. Quiescence Search (SEE + Delta Pruning)
         for forward_move in &gen_moves {
-            if search_quiet_checks && forward_move.is_quiet() && !self.chess_board.gives_check(*forward_move) {
+            let is_quiet = forward_move.is_quiet();
+            if search_quiet_checks && is_quiet && !self.chess_board.gives_check(*forward_move) {
                 continue;
             }
-
+            
             // --- STATE COMMITMENT & LEGALITY FILTER ---
             self.process_forward_move(*forward_move);
             if self.chess_board.is_previous_player_king_in_check() {
