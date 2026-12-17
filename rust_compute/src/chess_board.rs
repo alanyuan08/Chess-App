@@ -11,6 +11,8 @@ use crate::board_accumlator::*;
 use arrayvec::ArrayVec;
 
 // 0 -> White / 1 -> Black
+#[cfg_attr(target_arch = "aarch64", repr(C, align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
 #[derive(Debug, Clone)] 
 pub struct ChessBoard {
     pub pawns: [u64; 2],
@@ -233,23 +235,18 @@ impl ChessBoard {
     }
 
     // Compute Init Zobritist
-    pub fn compute_init_zobrist(&self) -> u64 { 
+    pub fn compute_init_zobrist(&self) -> u64 {
         let mut hash = 0u64;
 
-        // If piece_idx is 'Empty', this XORs with 0, which does nothing.
-        for (index, piece) in self.mailbox.iter().enumerate() {
-            let piece_idx = piece_type_zobrist(*piece);
-            hash ^= ZOBRIST_TABLE_MAP[piece_idx][index];
+        // If piece_idx is 'Empty' (0), ZOBRIST.pieces[0][index] is 0, so XOR is a no-op.
+        for (index, &piece) in self.mailbox.iter().enumerate() {
+            let piece_idx = piece_type_zobrist(piece);
+            hash ^= ZOBRIST.pieces[piece_idx][index];
         }
 
-        // Side to Move
-        hash ^= ZOBRIST_SIDE_TO_MOVE[active_player_zobrist(self.active_player)];
-
-        // Castling
-        hash ^= ZOBRIST_CASTLING[self.castling_rights as usize];
-
-        // En Passant
-        hash ^= ZOBRIST_EN_PASSANT[en_passant_zobrist(self.en_passant)];
+        hash ^= ZOBRIST.side_to_move[active_player_zobrist(self.active_player)]
+              ^ ZOBRIST.castling[self.castling_rights as usize]
+              ^ ZOBRIST.en_passant[en_passant_zobrist(self.en_passant)];
 
         hash
     }
@@ -491,142 +488,103 @@ impl ChessBoard {
     }
 
     // helper method for move piece
+    #[inline(always)]
     fn _move_piece(&mut self, move_command: ForwardMove) {
-        // Remove Start Piece / Add End Piece
-        let piece_type = piece_type_zobrist(self.mailbox[move_command.start_sq as usize]);
+        let start_sq = move_command.start_sq as usize;
+        let end_sq = move_command.end_sq as usize;
+        let move_piece = self.mailbox[start_sq];
+        debug_assert!(move_piece != BoardPiece::NONE);
 
-        self.zobrist_hash ^= ZOBRIST_TABLE_MAP[piece_type][move_command.start_sq as usize];
-        self.zobrist_hash ^= ZOBRIST_TABLE_MAP[piece_type][move_command.end_sq as usize];
+        let piece_type = piece_type_zobrist(move_piece);
+        self.zobrist_hash ^= ZOBRIST.pieces[piece_type][start_sq]
+                           ^ ZOBRIST.pieces[piece_type][end_sq];
 
-        let move_piece = self.mailbox[move_command.start_sq as usize];
         let player_index = self.player_index(piece_player(move_piece));
+        let from_to_bb = (1u64 << start_sq) | (1u64 << end_sq);
 
         match move_piece {
-            BoardPiece::WPAWN | BoardPiece::BPAWN=> {
-                self.pawns[player_index] ^= 1u64 << move_command.start_sq;
-                self.pawns[player_index] ^= 1u64 << move_command.end_sq;
-            },
-            BoardPiece::WBISHOP | BoardPiece::BBISHOP => {
-                self.bishops[player_index] ^= 1u64 << move_command.start_sq;
-                self.bishops[player_index] ^= 1u64 << move_command.end_sq;
-            },
-            BoardPiece::WKNIGHT | BoardPiece::BKNIGHT => {
-                self.knights[player_index] ^= 1u64 << move_command.start_sq;
-                self.knights[player_index] ^= 1u64 << move_command.end_sq;
-            },
-            BoardPiece::WROOK | BoardPiece::BROOK => {
-                self.rooks[player_index] ^= 1u64 << move_command.start_sq;
-                self.rooks[player_index] ^= 1u64 << move_command.end_sq;
-            },
-            BoardPiece::WQUEEN | BoardPiece::BQUEEN => {
-                self.queens[player_index] ^= 1u64 << move_command.start_sq;
-                self.queens[player_index] ^= 1u64 << move_command.end_sq;
-            },
-            BoardPiece::WKING | BoardPiece::BKING=> {
-                self.kings[player_index] ^= 1u64 << move_command.start_sq;
-                self.kings[player_index] ^= 1u64 << move_command.end_sq;
-            },
-            BoardPiece::NONE => {
-                return;
-            },
+            BoardPiece::WPAWN | BoardPiece::BPAWN => self.pawns[player_index] ^= from_to_bb,
+            BoardPiece::WBISHOP | BoardPiece::BBISHOP => self.bishops[player_index] ^= from_to_bb,
+            BoardPiece::WKNIGHT | BoardPiece::BKNIGHT => self.knights[player_index] ^= from_to_bb,
+            BoardPiece::WROOK | BoardPiece::BROOK => self.rooks[player_index] ^= from_to_bb,
+            BoardPiece::WQUEEN | BoardPiece::BQUEEN => self.queens[player_index] ^= from_to_bb,
+            BoardPiece::WKING | BoardPiece::BKING => self.kings[player_index] ^= from_to_bb,
+            BoardPiece::NONE => return,
         }
 
-        self.mailbox[move_command.start_sq as usize] = BoardPiece::NONE;
-        self.mailbox[move_command.end_sq as usize] = move_piece;
+        self.mailbox[start_sq] = BoardPiece::NONE;
+        self.mailbox[end_sq] = move_piece;
 
-        self.all_pieces[player_index] &= !(1u64 << move_command.start_sq);
-        self.all_pieces[player_index] |= 1u64 << move_command.end_sq;
-
-        self.occupied &= !(1u64 << move_command.start_sq);
-        self.occupied |= 1u64 << move_command.end_sq;
+        self.all_pieces[player_index] ^= from_to_bb;
+        self.occupied ^= from_to_bb;
     }
 
     // helper method for remove piece
+    #[inline(always)]
     fn _remove_piece(&mut self, remove_sq: usize) {
-        // Update Zobrist
-        let remove_piece_type = piece_type_zobrist(self.mailbox[remove_sq]);
-        self.zobrist_hash ^= ZOBRIST_TABLE_MAP[remove_piece_type][remove_sq];
-
         let remove_piece = self.mailbox[remove_sq];
+        debug_assert!(remove_piece != BoardPiece::NONE);
+
+        // Update Zobrist
+        let remove_piece_type = piece_type_zobrist(remove_piece);
+        self.zobrist_hash ^= ZOBRIST.pieces[remove_piece_type][remove_sq];
+
         let player_index = self.player_index(piece_player(remove_piece));
+        let sq_bb = 1u64 << remove_sq;
 
         match remove_piece {
-            BoardPiece::WPAWN | BoardPiece::BPAWN => {
-                self.pawns[player_index] ^= 1u64 << remove_sq;
-            },
-            BoardPiece::WBISHOP | BoardPiece::BBISHOP => {
-                self.bishops[player_index] ^= 1u64 << remove_sq;
-            },
-            BoardPiece::WKNIGHT | BoardPiece::BKNIGHT => {
-                self.knights[player_index] ^= 1u64 << remove_sq;
-            },
-            BoardPiece::WROOK | BoardPiece::BROOK => {
-                self.rooks[player_index] ^= 1u64 << remove_sq;
-            },
-            BoardPiece::WQUEEN | BoardPiece::BQUEEN => {
-                self.queens[player_index] ^= 1u64 << remove_sq;
-            },
-            BoardPiece::WKING | BoardPiece::BKING=> {
-                self.kings[player_index] ^= 1u64 << remove_sq;
-            },
-            BoardPiece::NONE => {
-                return;
-            },
+            BoardPiece::WPAWN | BoardPiece::BPAWN => self.pawns[player_index] ^= sq_bb,
+            BoardPiece::WBISHOP | BoardPiece::BBISHOP => self.bishops[player_index] ^= sq_bb,
+            BoardPiece::WKNIGHT | BoardPiece::BKNIGHT => self.knights[player_index] ^= sq_bb,
+            BoardPiece::WROOK | BoardPiece::BROOK => self.rooks[player_index] ^= sq_bb,
+            BoardPiece::WQUEEN | BoardPiece::BQUEEN => self.queens[player_index] ^= sq_bb,
+            BoardPiece::WKING | BoardPiece::BKING => self.kings[player_index] ^= sq_bb,
+            BoardPiece::NONE => return,
         }
 
         self.mailbox[remove_sq] = BoardPiece::NONE;
-        self.all_pieces[player_index] ^= 1u64 << remove_sq;
-        self.occupied ^= 1u64 << remove_sq;
+        self.all_pieces[player_index] ^= sq_bb;
+        self.occupied ^= sq_bb;
     }
 
-    fn _place_piece(&mut self, place_sq: usize, piece_type: BoardPiece) {   
+    #[inline(always)]
+    fn _place_piece(&mut self, place_sq: usize, piece_type: BoardPiece) {
+        debug_assert!(piece_type != BoardPiece::NONE);
+
         // Update Zobrist
         let add_piece_type = piece_type_zobrist(piece_type);
-        self.zobrist_hash ^= ZOBRIST_TABLE_MAP[add_piece_type][place_sq];
+        self.zobrist_hash ^= ZOBRIST.pieces[add_piece_type][place_sq];
 
         let player_index = self.player_index(piece_player(piece_type));
+        let sq_bb = 1u64 << place_sq;
 
         match piece_type {
-            BoardPiece::WPAWN | BoardPiece::BPAWN => {
-                self.pawns[player_index] ^= 1u64 << place_sq;
-            },
-            BoardPiece::WBISHOP | BoardPiece::BBISHOP => {
-                self.bishops[player_index] ^= 1u64 << place_sq;
-            },
-            BoardPiece::WKNIGHT | BoardPiece::BKNIGHT => {
-                self.knights[player_index] ^= 1u64 << place_sq;
-            },
-            BoardPiece::WROOK | BoardPiece::BROOK => {
-                self.rooks[player_index] ^= 1u64 << place_sq;
-            },
-            BoardPiece::WQUEEN | BoardPiece::BQUEEN => {
-                self.queens[player_index] ^= 1u64 << place_sq;
-            },
-            BoardPiece::WKING | BoardPiece::BKING=> {
-                self.kings[player_index] ^= 1u64 << place_sq;
-            },
-            BoardPiece::NONE => {
-                return;
-            },
+            BoardPiece::WPAWN | BoardPiece::BPAWN => self.pawns[player_index] ^= sq_bb,
+            BoardPiece::WBISHOP | BoardPiece::BBISHOP => self.bishops[player_index] ^= sq_bb,
+            BoardPiece::WKNIGHT | BoardPiece::BKNIGHT => self.knights[player_index] ^= sq_bb,
+            BoardPiece::WROOK | BoardPiece::BROOK => self.rooks[player_index] ^= sq_bb,
+            BoardPiece::WQUEEN | BoardPiece::BQUEEN => self.queens[player_index] ^= sq_bb,
+            BoardPiece::WKING | BoardPiece::BKING => self.kings[player_index] ^= sq_bb,
+            BoardPiece::NONE => return,
         }
 
         self.mailbox[place_sq] = piece_type;
-        self.all_pieces[player_index] ^= 1u64 << place_sq;
-        self.occupied ^= 1u64 << place_sq;
+        self.all_pieces[player_index] ^= sq_bb;
+        self.occupied ^= sq_bb;
     }
 
     // Used Prior / After Execute Move/ Undo
     #[inline(always)]
     fn zobrist_xor(&mut self) {
-        self.zobrist_hash ^= ZOBRIST_SIDE_TO_MOVE[active_player_zobrist(self.active_player)];
-        self.zobrist_hash ^= ZOBRIST_EN_PASSANT[en_passant_zobrist(self.en_passant)];
-        self.zobrist_hash ^= ZOBRIST_CASTLING[self.castling_rights as usize];
+        self.zobrist_hash ^= ZOBRIST.side_to_move[active_player_zobrist(self.active_player)]
+                           ^ ZOBRIST.en_passant[en_passant_zobrist(self.en_passant)]
+                           ^ ZOBRIST.castling[self.castling_rights as usize];
     }
 
     #[inline(always)]
     fn get_normalized_king_state(king_sq: u8, is_black: bool) -> (u8, bool) {
         // 1. If it's a black king, swap it to a white "side to move" king via vertical flip
-        let k_sq = if is_black { king_sq ^ 63 } else { king_sq };
+        let k_sq = if is_black { king_sq ^ 56 } else { king_sq };
         
         // 2. Resolve horizontal wing mirroring (Files E-H map to A-D)
         let is_mirrored = (k_sq % 8) >= 4;
@@ -902,16 +860,16 @@ impl ChessBoard {
 
     /// Evaluates the 512 -> 16 -> 1 L1-resident tactical capture volatility gate.
     /// `input` is the perspective-concatenated ClippedReLU accumulator [0..=128] (scale 128).
-    /// Returns the raw logit scaled by 1024 (`> 0` means P(noisy) > 0.50).
+    /// Returns the raw logit scaled by 8192 (`> 0` means P(noisy) > 0.50).
     #[inline]
-    pub fn forward_logit(&self, buffer: &NnueInferenceBuffer) -> i32 {
+    pub fn forward_logit(&self, buffer: &mut NnueInferenceBuffer) -> i32 {
         let l2_inputs = &buffer.l2_inputs;
         let l1_weights = &self.l1_classifier.l1_weights;
         let l1_biases = &self.l1_classifier.l1_biases;
+        
+        let hidden = &mut buffer.l1_classifier_inputs;
 
-        let mut hidden = [0i32; 16];
-
-        // Hidden Layer 1: 512 -> 16 (scale 128 * scale 32 = scale 4096 -> >> 7 -> scale 32)
+        // Hidden Layer 1: 512 -> 16 (scale 128 * scale 32 = scale 8192 -> >> 6 -> scale 128)
         for neuron in 0..16 {
             let weights = &l1_weights[neuron];
             let mut sum = l1_biases[neuron];
@@ -920,16 +878,16 @@ impl ChessBoard {
                 sum += (l2_inputs[i] as i32) * (weights[i] as i32);
             }
 
-            // ClippedReLU [0.0, 1.0] quantized to [0, 32]
-            hidden[neuron] = (sum >> 7).clamp(0, 32);
+            // ClippedReLU [0.0, 1.0] quantized to [0, 127]
+            hidden[neuron] = (sum >> 6).clamp(0, 127) as i8;
         }
 
-        // Output Layer: 16 -> 1 (scale 32 * scale 32 = scale 1024)
+        // Output Layer: 16 -> 1 (scale 128 * scale 32 = scale 8192)
         let output_weights = &self.l1_classifier.output_weights;
         let mut logit = self.l1_classifier.output_bias;
 
         for i in 0..16 {
-            logit += hidden[i] * (output_weights[i] as i32);
+            logit += (hidden[i] as i32) * (output_weights[i] as i32);
         }
 
         logit
@@ -994,22 +952,20 @@ impl ChessBoard {
         // =========================================================================
         // --- ADD GLOBAL CASTLING RIGHTS TO THE INDEX TRACKS (Indices 22528-22531) ---
         // =========================================================================
-        let raw_rights = self.castling_rights & 0x0F;
+        let raw_rights = self.castling_rights & 0x0F; // bit 0=wK, 1=wQ, 2=bK, 3=bQ
 
-        // Horizontal king-file mirroring flags (true when king is on files E, F, G, H)
+        // Horizontal king-file mirroring flags (oriented via ^ 56 for Black so files A..H stay consistent)
         let mirror_w = ((w_king_sq & 7) >= 4) as u8;
-        let mirror_b = (((b_king_sq ^ 63) & 7) >= 4) as u8;
+        let mirror_b = (((b_king_sq ^ 56) & 7) >= 4) as u8;
 
-        // Branchless bit-swap for White's K/Q bits (0 <-> 1) when mirror_w == 1
-        let w_diff = ((raw_rights ^ (raw_rights >> 1)) & 0b0001) * mirror_w;
-        let mirrored_w_part = raw_rights ^ (w_diff | (w_diff << 1));
+        // Swaps BOTH bit 0<->1 (own K/Q) AND bit 2<->3 (enemy K/Q) when mirror == 1
+        let swap_kq = |rights: u8, mirror: u8| -> u8 {
+            let diff = ((rights ^ (rights >> 1)) & 0b0101) * mirror;
+            rights ^ (diff | (diff << 1))
+        };
 
-        // Branchless bit-swap for Black's k/q bits (2 <-> 3) when mirror_b == 1
-        let b_diff = ((mirrored_w_part ^ (mirrored_w_part >> 1)) & 0b0100) * mirror_b;
-        let mirrored_rights = mirrored_w_part ^ (b_diff | (b_diff << 1));
-
-        // White Perspective Castling Loop (bits 0..3 = [wK, wQ, bK, bQ])
-        let mut w_rights = mirrored_rights;
+        // White Perspective Castling Loop: [wK, wQ, bK, bQ] mirrored by mirror_w
+        let mut w_rights = swap_kq(raw_rights, mirror_w);
         while w_rights != 0 && w_count < 35 {
             let offset = w_rights.trailing_zeros() as usize;
             white_indices[w_count] = CASTLING_BASE + offset;
@@ -1017,8 +973,9 @@ impl ChessBoard {
             w_rights &= w_rights - 1;
         }
 
-        // Black Perspective Castling Loop (swap low/high 2-bit pairs -> [bK, bQ, wK, wQ])
-        let mut b_rights = ((mirrored_rights >> 2) | (mirrored_rights << 2)) & 0x0F;
+        // Black Perspective Castling Loop: [bK, bQ, wK, wQ] mirrored by mirror_b
+        let b_base_rights = ((raw_rights >> 2) | (raw_rights << 2)) & 0x0F;
+        let mut b_rights = swap_kq(b_base_rights, mirror_b);
         while b_rights != 0 && b_count < 35 {
             let offset = b_rights.trailing_zeros() as usize;
             black_indices[b_count] = CASTLING_BASE + offset;
@@ -1179,15 +1136,15 @@ impl ChessBoard {
         let raw_lost = (prev_castle_rights & !self.castle_rights()) & 0x0F;
         if raw_lost != 0 {
             let mirror_w = ((w_king_sq & 7) >= 4) as u8;
-            let mirror_b = (((b_king_sq ^ 63) & 7) >= 4) as u8;
+            let mirror_b = (((b_king_sq ^ 56) & 7) >= 4) as u8;
 
-            let w_diff = ((raw_lost ^ (raw_lost >> 1)) & 0b0001) * mirror_w;
-            let m_w = raw_lost ^ (w_diff | (w_diff << 1));
+            // Swaps BOTH bit 0<->1 (own K/Q) AND bit 2<->3 (enemy K/Q) when mirror == 1
+            let swap_kq = |rights: u8, mirror: u8| -> u8 {
+                let diff = ((rights ^ (rights >> 1)) & 0b0101) * mirror;
+                rights ^ (diff | (diff << 1))
+            };
 
-            let b_diff = ((m_w ^ (m_w >> 1)) & 0b0100) * mirror_b;
-            let mirrored_lost = m_w ^ (b_diff | (b_diff << 1));
-
-            let mut w_lost = mirrored_lost;
+            let mut w_lost = swap_kq(raw_lost, mirror_w);
             while w_lost != 0 {
                 let row = &weights[CASTLING_BASE + (w_lost.trailing_zeros() as usize)];
                 for i in 0..256 {
@@ -1196,7 +1153,8 @@ impl ChessBoard {
                 w_lost &= w_lost - 1;
             }
 
-            let mut b_lost = ((mirrored_lost >> 2) | (mirrored_lost << 2)) & 0x0F;
+            let b_base_lost = ((raw_lost >> 2) | (raw_lost << 2)) & 0x0F;
+            let mut b_lost = swap_kq(b_base_lost, mirror_b);
             while b_lost != 0 {
                 let row = &weights[CASTLING_BASE + (b_lost.trailing_zeros() as usize)];
                 for i in 0..256 {

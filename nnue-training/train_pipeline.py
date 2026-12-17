@@ -137,45 +137,64 @@ class StockfishNNUE(Model):
         super().__init__(**kwargs)
         self.input_features = input_features
         self.scale_max = scale_max
-        self.alpha_leak = alpha_leak
+        self.alpha_leak = float(alpha_leak)
         self.max_active_features = MAX_ACTIVE_FEATURES
+
+        # Dynamic non-trainable variable so changing alpha_leak mid-training
+        # updates the compiled TF graph immediately without retracing
+        self.alpha_leak_var = keras.Variable(
+            self.alpha_leak, trainable=False, dtype="float32", name="alpha_leak_var"
+        )
 
         # --- Architecture Layer Instantiations ---
         nnue_accumulator_init = keras.initializers.RandomNormal(mean=0.0, stddev=0.05, seed=42)
-        
+
         self.embedding_layer = layers.Embedding(
             input_dim=self.input_features + 1,
-            output_dim=256, 
-            mask_zero=True, 
+            output_dim=256,
+            mask_zero=True,
             embeddings_initializer=nnue_accumulator_init,
-            name="accumulator_layer"
+            name="accumulator_layer",
         )
-        
+
         self.concat = layers.Concatenate(name="perspective_multiplex")
-        
+
         hidden_init = keras.initializers.HeNormal(seed=42)
-        self.dense2 = layers.Dense(32, activation=None, use_bias=True, kernel_initializer=hidden_init, name="hidden_layer_2")
-        self.dense3 = layers.Dense(32, activation=None, use_bias=True, kernel_initializer=hidden_init, name="hidden_layer_3")
-        self.chess_eval = layers.Dense(1, activation=None, use_bias=True, kernel_initializer=hidden_init, name="chess_eval")
+        self.dense2 = layers.Dense(
+            32, activation=None, use_bias=True, kernel_initializer=hidden_init, name="hidden_layer_2"
+        )
+        self.dense3 = layers.Dense(
+            32, activation=None, use_bias=True, kernel_initializer=hidden_init, name="hidden_layer_3"
+        )
+        self.chess_eval = layers.Dense(
+            1, activation=None, use_bias=True, kernel_initializer=hidden_init, name="chess_eval"
+        )
 
     def get_config(self):
         """
-        Enables Keras to cleanly serialize and recreate this exact model configuration 
+        Enables Keras to cleanly serialize and recreate this exact model configuration
         during ModelCheckpoint saving and loading operations.
         """
         config = super().get_config()
         config.update({
             "input_features": self.input_features,
             "scale_max": self.scale_max,
-            "alpha_leak": self.alpha_leak,
+            "alpha_leak": float(keras.ops.convert_to_numpy(self.alpha_leak_var)),
         })
         return config
 
+    def set_alpha_leak(self, new_alpha: float):
+        """Updates the live leak slope in-place without recompiling the graph."""
+        self.alpha_leak = float(new_alpha)
+        self.alpha_leak_var.assign(self.alpha_leak)
+
     def safe_leaky_clipped_relu(self, x):
-        floor_handled = keras.ops.maximum(x, 0.0) + self.alpha_leak * keras.ops.minimum(x, 0.0)
+        # When alpha_leak_var == 0.0, this reduces identically to hard clamp(x, 0.0, scale_max)
+        alpha = self.alpha_leak_var
+        floor_handled = keras.ops.maximum(x, 0.0) + alpha * keras.ops.minimum(x, 0.0)
         capped = keras.ops.minimum(floor_handled, self.scale_max)
         overshoot = keras.ops.maximum(floor_handled - self.scale_max, 0.0)
-        return capped + (self.alpha_leak * overshoot)
+        return capped + (alpha * overshoot)
 
     def call(self, inputs):
         active_input = inputs["active_features"]
@@ -196,33 +215,31 @@ class StockfishNNUE(Model):
         p_act = self.safe_leaky_clipped_relu(p_acc_raw)
 
         merged = self.concat([a_act, p_act])
-        
+
         x2_raw = self.dense2(merged)
         x2_act = self.safe_leaky_clipped_relu(x2_raw)
 
         x3_raw = self.dense3(x2_act)
         x3_act = self.safe_leaky_clipped_relu(x3_raw)
-        
+
         raw_eval = self.chess_eval(x3_act)
-        
+
         return raw_eval * 360.0
-    
+
     def train_step(self, data):
         x, y = data
-        
+
         with tf.GradientTape() as tape:
             y_pred = self(x, training=True)
             loss = self.compute_loss(x=x, y=y, y_pred=y_pred)
-            
+
         gradients = tape.gradient(loss, self.trainable_variables)
         self.optimizer.apply_gradients(zip(gradients, self.trainable_variables))
-        
-        # 1. Manually update your custom centipawn evaluation metrics
+
         for metric in self.metrics:
             if metric.name != "loss":
                 metric.update_state(y, y_pred)
-                
-        # 2. Build the output tracker and explicitly inject the computed loss scalar
+
         results = {m.name: m.result() for m in self.metrics if m.name != "loss"}
         results["loss"] = loss
         return results
@@ -231,16 +248,48 @@ class StockfishNNUE(Model):
         x, y = data
         y_pred = self(x, training=False)
         loss = self.compute_loss(x=x, y=y, y_pred=y_pred)
-        
-        # 1. Update validation metric logs
+
         for metric in self.metrics:
             if metric.name != "loss":
                 metric.update_state(y, y_pred)
-                
-        # 2. Build the output tracker and explicitly inject the validation loss
+
         results = {m.name: m.result() for m in self.metrics if m.name != "loss"}
         results["loss"] = loss
         return results
+
+class LeakAnnealingCallback(keras.callbacks.Callback):
+    def __init__(
+        self,
+        checkpoint_callback=None,
+        initial_alpha=0.01,
+        anneal_start_epoch=24,
+        hard_start_epoch=27,
+    ):
+        super().__init__()
+        self.checkpoint_callback = checkpoint_callback
+        self.initial_alpha = float(initial_alpha)
+        self.anneal_start_epoch = anneal_start_epoch
+        self.hard_start_epoch = hard_start_epoch
+
+    def on_epoch_begin(self, epoch, logs=None):
+        if epoch < self.anneal_start_epoch:
+            new_alpha = self.initial_alpha
+        elif epoch >= self.hard_start_epoch:
+            new_alpha = 0.0
+        else:
+            span = max(1, self.hard_start_epoch - self.anneal_start_epoch)
+            progress = (epoch - self.anneal_start_epoch) / span
+            new_alpha = self.initial_alpha * (1.0 - progress)
+
+        self.model.set_alpha_leak(new_alpha)
+
+        # Reset best tracker once hard ClippedReLU starts so saved weights match Rust 100%
+        if epoch == self.hard_start_epoch and self.checkpoint_callback is not None:
+            self.checkpoint_callback.best = float("inf")
+            print(f"[Activation] Epoch {epoch + 1}: Resetting checkpoint best for HARD ClippedReLU phase")
+
+        mode = "HARD ClippedReLU" if new_alpha == 0.0 else f"Leaky (alpha={new_alpha:.5f})"
+        print(f"[Activation] Epoch {epoch + 1}: {mode}")
 
 # =========================================================================
 # COMPLETED REWRITTEN NEWBOB SCHEDULER CALLBACK
@@ -447,8 +496,8 @@ def close_position_error(y_true, y_pred):
     # 1. Compute raw absolute error per position
     raw_error = keras.ops.abs(y_true_float - y_pred_float)
     
-    # 2. Create a mask for positions within the 0 to 250 centipawn range (absolute value)
-    is_close_position = keras.ops.abs(y_true_float) <= 250.0
+    # 2. Create a mask for positions within the 0 to 150 centipawn range (absolute value)
+    is_close_position = keras.ops.abs(y_true_float) <= 150.0
     mask = keras.ops.cast(is_close_position, "float32")
     
     # 3. Filter the error using the mask
@@ -601,6 +650,13 @@ def train_nnue_on_fens():
         verbose=1
     )
 
+    leak_annealing_cb = LeakAnnealingCallback(
+        checkpoint_callback=checkpoint_cb,
+        initial_alpha=0.01,
+        anneal_start_epoch=19,
+        hard_start_epoch=22,
+    )
+
     # 6. Fit Execution: Runs perfectly synchronized across all 30 epochs
     model.fit(
         train_dataset,
@@ -609,7 +665,7 @@ def train_nnue_on_fens():
         validation_data=val_dataset,
         validation_steps=VALIDATION_PER_EPOCH,
         shuffle=False, 
-        callbacks=[smooth_decay_cb, newbob_callback, checkpoint_cb, cleanup_cb]
+        callbacks=[leak_annealing_cb, smooth_decay_cb, newbob_callback, checkpoint_cb, cleanup_cb]
     )
 
     print("\nTraining complete. Terminating background workers cleanly...")

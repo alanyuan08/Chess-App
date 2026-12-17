@@ -16,10 +16,9 @@ use crate::search_command::*;
 
 pub type PieceToHistory = [[[[i16; 64]; 13]; 64]; 13];
 pub static EMPTY_CONT_HISTORY: [[i16; 64]; 13] = [[0; 64]; 13];
-pub static EMPTY_KILLERS: [[ForwardMove; 2]; 64] = [[ForwardMove::NULL_MOVE; 2]; 64];
-pub static EMPTY_HISTORY: [[[i16; 64]; 64]; 2] = [[[0; 64]; 64]; 2];
-pub static EMPTY_CAPTURE_HISTORY: [[[i16; 13]; 64]; 13] = [[[0; 13]; 64]; 13];
 
+#[cfg_attr(target_arch = "aarch64", repr(C, align(128)))]
+#[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
 #[derive(Clone)] 
 pub struct SearchWorker  {
     transposition_table: Arc<TranspositionTable>,
@@ -310,10 +309,10 @@ impl SearchWorker {
     fn get_aspiration_delta(score: i16, root_volatility_logit: i32) -> i16 {
         let abs_score = score.saturating_abs();
 
-        // < -1024 = verified quiet state (zero tactical captures -> tighten by -12 cp)
-        // > +1024 = verified hanging pieces / tactical tension (widen by +25 cp)
-        let volatility_adj = -((root_volatility_logit < -1024) as i16) * 12
-            + ((root_volatility_logit > 1024) as i16) * 25;
+        // < -8192 = verified quiet state (zero tactical captures -> tighten by -12 cp)
+        // > +8192 = verified hanging pieces / tactical tension (widen by +25 cp)
+        let volatility_adj = -((root_volatility_logit < -8192) as i16) * 12
+            + ((root_volatility_logit > 8192) as i16) * 25;
 
         35 + ((abs_score > 100) as i16) * 10
            + ((abs_score > 250) as i16) * 20
@@ -633,8 +632,8 @@ impl SearchWorker {
 
     // L1-Resident Tactical Capture Volatility Gate (reuses `thread_buffer.l1_output` filled by `static_eval()`)
     #[inline]
-    fn capture_volatility(&self) -> i32 {
-        self.chess_board.forward_logit(&self.thread_buffer)
+    fn capture_volatility(&mut self) -> i32 {
+        self.chess_board.forward_logit(&mut self.thread_buffer)
     }
 
     // Process Negamax
@@ -761,8 +760,8 @@ impl SearchWorker {
         };
 
         let is_pv = beta - alpha > 1;
-        let is_super_quiet = volatility_logit < -1024;
-        let is_high_volatility = volatility_logit > 1024;
+        let is_super_quiet = volatility_logit < -8192;
+        let is_high_volatility = volatility_logit > 8192;
 
         // 4. Reverse Futility Pruning (Non-PV nodes, capture-settled & fortress-aware margin)
         let is_high_confidence = (static_eval.abs() <= 150) && is_super_quiet;

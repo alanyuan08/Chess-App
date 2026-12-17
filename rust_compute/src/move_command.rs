@@ -178,12 +178,6 @@ impl BoardPiece {
     }
 }
 
-/// Flips a square vertically for Black's perspective (e.g., square 0/a1 becomes 56/a8)
-#[inline(always)]
-pub fn flip_square(sq: u8) -> u8 {
-    sq ^ 63
-}
-
 pub const KING_BUCKET_MAP: [u8; 64] = [
     0,  1,  2,  3,    3,  2,  1,  0,
     
@@ -217,7 +211,7 @@ pub fn get_feature_index(
     let (k_sq, p_sq, b_orig_type) = if is_black_active {
         // Rotate 180 degrees vertically and invert side types for Black's perspective
         let inverted_type = (piece_type + 6) % 12;
-        (king_sq ^ 63, piece_sq ^ 63, inverted_type)
+        (king_sq ^ 56, piece_sq ^ 56, inverted_type)
     } else {
         (king_sq, piece_sq, piece_type)
     };

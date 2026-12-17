@@ -83,25 +83,29 @@ def canonicalize_board_white_and_mirror(
 def parse_fen_to_features(fen_string):
     """
     Parses a standard FEN string into sparse categorical feature indices for a
-    10-bucket, horizontally mirrored HalfKA NNUE layout using the custom PIECE_MAP.
-    
-    Appends 4 traditional castling right nodes to the end of the feature transformer
-    array (Indices 7040-7043)
+    10-bucket, horizontally mirrored HalfKA NNUE layout using Side-to-Move (Us)
+    and Opponent (Them) perspectives.
+
+    Appends 4 castling right nodes to the end of the feature transformer array:
+      +0: Side-to-Move Kingside (mirrored to Queenside if own king file >= 4)
+      +1: Side-to-Move Queenside (mirrored to Kingside if own king file >= 4)
+      +2: Opponent Kingside (mirrored to Queenside if own king file >= 4)
+      +3: Opponent Queenside (mirrored to Kingside if own king file >= 4)
 
     Returns:
-        tuple: (active_side_indices, passive_side_indices)
+        tuple: (stm_indices, opp_indices)
                Each list contains integer indices ranging from 0 to 7043.
     """
     parts = fen_string.split()
     board_part = parts[0]
     turn_part = parts[1]
     castling_part = parts[2] if len(parts) > 2 else "-"
-    is_black_turn = (turn_part == 'b')
-        
-    # Process FEN ranks from top to bottom (Rank 8 down to Rank 1)
+    stm_is_black = (turn_part == 'b')
+
+    # Process FEN ranks from Rank 1 (bottom) to Rank 8 (top): Square 0 = A1, Square 63 = H8
     rows = board_part.split('/')
-    rows.reverse()  # Reverse so Square 0 = A1, Square 63 = H8
-    
+    rows.reverse()
+
     clean_board = ""
     for row in rows:
         for char in row:
@@ -109,119 +113,77 @@ def parse_fen_to_features(fen_string):
                 clean_board += '.' * int(char)
             else:
                 clean_board += char
-                    
-    pieces = []  
-    white_king_sq = 0
-    black_king_sq = 0
-        
-    # Scan the board to collect pieces and isolate King positions
+
+    pieces = []
+    stm_king_sq = 0
+    opp_king_sq = 0
+
+    stm_king_char = 'k' if stm_is_black else 'K'
+    opp_king_char = 'K' if stm_is_black else 'k'
+
+    # Scan the board to collect pieces and isolate both King positions
     for sq in range(64):
         char = clean_board[sq]
         if char == '.':
             continue
         piece_type_id = PIECE_MAP[char]
         pieces.append((piece_type_id, char, sq))
-        if char == 'K':
-            white_king_sq = sq
-        elif char == 'k':
-            black_king_sq = sq
+        if char == stm_king_char:
+            stm_king_sq = sq
+        elif char == opp_king_char:
+            opp_king_sq = sq
 
-    # --------------------------------------------------------------------------
-    # --- RESOLVE WHITE KING BUCKET & HORIZONTAL MIRRORING FLAG ---
-    # --------------------------------------------------------------------------
-    white_king_file = white_king_sq % 8
-    mirror_white = (white_king_file >= 4)  # True if King is on files E, F, G, or H
-    
-    # If the king is on the right wing, look up bucket using its mirrored position
-    w_king_lookup_sq = white_king_sq ^ 7 if mirror_white else white_king_sq
-    white_king_bucket = KING_BUCKET_MAP[w_king_lookup_sq]
+    def build_perspective_indices(perspective_is_black, own_king_sq, own_k, own_q, enemy_k, enemy_q):
+        # Orient king square relative to this perspective's own home rank (Rank 1..8)
+        oriented_king_sq = (own_king_sq ^ 56) if perspective_is_black else own_king_sq
+        mirror_horiz = (oriented_king_sq % 8) >= 4  # True if King is on files E, F, G, or H
 
-    # --------------------------------------------------------------------------
-    # --- RESOLVE BLACK KING BUCKET & HORIZONTAL MIRRORING FLAG ---
-    # --------------------------------------------------------------------------
-    # Rotate square 180 degrees vertically so Black tracks the board from its own side
-    black_king_sq_rotated = black_king_sq ^ 63
-    black_king_file = black_king_sq_rotated % 8
-    mirror_black = (black_king_file >= 4)
-    
-    b_king_lookup_sq = black_king_sq_rotated ^ 7 if mirror_black else black_king_sq_rotated
-    black_king_bucket = KING_BUCKET_MAP[b_king_lookup_sq]
+        lookup_king_sq = (oriented_king_sq ^ 7) if mirror_horiz else oriented_king_sq
+        king_bucket = KING_BUCKET_MAP[lookup_king_sq]
 
-    white_perspective_indices = []
-    black_perspective_indices = []
-        
-    for p_type, char, p_sq in pieces:
-        # ----------------------------------------------------------------------
-        # --- WHITE PERSPECTIVE ---
-        # ----------------------------------------------------------------------
-        if p_type != 5:  # Skip own King ('K' feature index 5 is omitted)
-            # Shift types above omitted King down by 1 to compress features to 0..10 range
-            w_compressed_type = p_type if p_type < 5 else p_type - 1
-            
-            # If White King requires horizontal mirroring, flip this piece square horizontally
-            final_w_sq = p_sq ^ 7 if mirror_white else p_sq
-            
-            w_idx = (white_king_bucket * FEATURES_PER_BUCKET) + (w_compressed_type * 64) + final_w_sq
-            white_perspective_indices.append(w_idx)
-                
-        # ----------------------------------------------------------------------
-        # --- BLACK PERSPECTIVE (Flipped & Rotated) ---
-        # ----------------------------------------------------------------------
-        # Invert side mapping using your custom mapping indices (P<->p, B<->b, etc.)
-        b_orig_type = (p_type + 6) % 12
-        
-        if b_orig_type != 5:  # Skip own King ('k' became index 5 after side inversion)
-            # Compress feature types to 0..10 range
-            b_compressed_type = b_orig_type if b_orig_type < 5 else b_orig_type - 1
-            
-            # Flip square 180 degrees vertically for baseline black perspective
-            b_sq_rotated = p_sq ^ 63
-            
-            # If Black King requires horizontal mirroring, flip this square horizontally too
-            final_b_sq = b_sq_rotated ^ 7 if mirror_black else b_sq_rotated
-            
-            b_idx = (black_king_bucket * FEATURES_PER_BUCKET) + (b_compressed_type * 64) + final_b_sq
-            black_perspective_indices.append(b_idx)
+        indices = []
+        for p_type, _, p_sq in pieces:
+            # Map piece type so 0..5 = own pieces (own King == 5), 6..11 = enemy pieces
+            rel_type = ((p_type + 6) % 12) if perspective_is_black else p_type
 
-    # --------------------------------------------------------------------------
-    # --- TRADITIONAL CASTLING INFLATION LAYER (Indices 7040 - 7043) ---
-    # --------------------------------------------------------------------------
-    has_w_king  = 'K' in castling_part
-    has_w_queen = 'Q' in castling_part
-    has_b_king  = 'k' in castling_part
-    has_b_queen = 'q' in castling_part
+            if rel_type == 5:  # Skip own King (encoded via king_bucket)
+                continue
 
-    if mirror_white:
-        w_k_final = has_w_queen
-        w_q_final = has_w_king
+            compressed_type = rel_type if rel_type < 5 else rel_type - 1
+            oriented_sq = (p_sq ^ 56) if perspective_is_black else p_sq
+            final_sq = (oriented_sq ^ 7) if mirror_horiz else oriented_sq
+
+            idx = (king_bucket * FEATURES_PER_BUCKET) + (compressed_type * 64) + final_sq
+            indices.append(idx)
+
+        # Mirror BOTH own and enemy Kingside/Queenside castling rights when this view mirrors horizontally
+        if mirror_horiz:
+            final_own_k, final_own_q = own_q, own_k
+            final_enemy_k, final_enemy_q = enemy_q, enemy_k
+        else:
+            final_own_k, final_own_q = own_k, own_q
+            final_enemy_k, final_enemy_q = enemy_k, enemy_q
+
+        if final_own_k:   indices.append(CASTLING_BASE + 0)
+        if final_own_q:   indices.append(CASTLING_BASE + 1)
+        if final_enemy_k: indices.append(CASTLING_BASE + 2)
+        if final_enemy_q: indices.append(CASTLING_BASE + 3)
+
+        return indices
+
+    has_w_k = 'K' in castling_part
+    has_w_q = 'Q' in castling_part
+    has_b_k = 'k' in castling_part
+    has_b_q = 'q' in castling_part
+
+    if stm_is_black:
+        stm_indices = build_perspective_indices(True, stm_king_sq, has_b_k, has_b_q, has_w_k, has_w_q)
+        opp_indices = build_perspective_indices(False, opp_king_sq, has_w_k, has_w_q, has_b_k, has_b_q)
     else:
-        w_k_final = has_w_king
-        w_q_final = has_w_queen
+        stm_indices = build_perspective_indices(False, stm_king_sq, has_w_k, has_w_q, has_b_k, has_b_q)
+        opp_indices = build_perspective_indices(True, opp_king_sq, has_b_k, has_b_q, has_w_k, has_w_q)
 
-    if mirror_black:
-        b_k_final = has_b_queen
-        b_q_final = has_b_king
-    else:
-        b_k_final = has_b_king
-        b_q_final = has_b_queen
-
-    # White Indexes (Us = White, Them = Black)
-    if w_k_final: white_perspective_indices.append(CASTLING_BASE + 0)
-    if w_q_final: white_perspective_indices.append(CASTLING_BASE + 1)
-    if b_k_final: white_perspective_indices.append(CASTLING_BASE + 2)
-    if b_q_final: white_perspective_indices.append(CASTLING_BASE + 3)
-
-    # Black Indexes (Us = Black, Them = White)
-    if b_k_final: black_perspective_indices.append(CASTLING_BASE + 0)
-    if b_q_final: black_perspective_indices.append(CASTLING_BASE + 1)
-    if w_k_final: black_perspective_indices.append(CASTLING_BASE + 2)
-    if w_q_final: black_perspective_indices.append(CASTLING_BASE + 3)
-
-    # Return indices organized cleanly by active player turn
-    if is_black_turn:
-        return black_perspective_indices, white_perspective_indices
-    else:
-        return white_perspective_indices, black_perspective_indices
+    return stm_indices, opp_indices
 
 def is_invalid_training_row(depth_val: int, knodes: int) -> bool:
     """

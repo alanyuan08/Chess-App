@@ -204,27 +204,26 @@ class L1Classifier(Model):
 # --- Export L1-Resident Classifier Weights for Rust ---
 def export_l1_classifier_for_rust(model, file_path="l1_classifier.nnue"):
     with open(file_path, "wb") as f:
-        # 1. Hidden Layer 1 (512 -> 32)
-        # Input: u8/i16 (scale 128) | Weights: i8 (scale 32) | Bias: i32 (scale 4096)
-        # Rust: Shift Right by 7 (>> 7) and clip to [0, 32]
+        # 1. Hidden Layer 1 (512 -> 16)
+        # Input: 128 | Weights: i8 (scale 64) | Product: 8192 -> Rust >> 6 -> Output scale: 128 [0, 127]
         layer1 = model.get_layer("l1_hidden_layer_1")
         w1, b1 = layer1.get_weights()
-        w1_quant = np.ascontiguousarray(np.clip(np.round(w1.T * 32.0), -128, 127).astype(np.int8))
-        b1_quant = np.round(b1 * 4096.0).astype(np.int32)
+        w1_quant = np.ascontiguousarray(np.clip(np.round(w1.T * 64.0), -128, 127).astype(np.int8))
+        b1_quant = np.round(b1 * 8192.0).astype(np.int32)
         f.write(w1_quant.tobytes())
         f.write(b1_quant.tobytes())
 
         # 2. Output Layer (32 -> 1)
-        # Input: u8/i16 (scale 32) | Weights: i8 (scale 32) | Bias: i32 (scale 1024)
-        # Rust: Raw i32 sum is (logit * 1024)
+        # Input: 128 | Weights: i8 (scale 64) | Product: 8192 -> Rust raw i32 sum == (logit * 8192)
         output_layer = model.get_layer("noisy_gate")
         w2, b2 = output_layer.get_weights()
-        w2_quant = np.ascontiguousarray(np.clip(np.round(w2.T * 32.0), -128, 127).astype(np.int8))
-        b2_quant = np.round(b2 * 1024.0).astype(np.int32)
+        w2_quant = np.ascontiguousarray(np.clip(np.round(w2.T * 64.0), -128, 127).astype(np.int8))
+        b2_quant = np.round(b2 * 8192.0).astype(np.int32)
         f.write(w2_quant.tobytes())
         f.write(b2_quant.tobytes())
 
-    print(f"[SUCCESS] L1 Classifier (8,280 bytes / 8.08 KB) written to: {file_path}")
+    total_bytes = w1_quant.nbytes + b1_quant.nbytes + w2_quant.nbytes + b2_quant.nbytes
+    print(f"[SUCCESS] L1 Classifier ({total_bytes} bytes) written to: {file_path}")
 
 class LogitRecall(keras.metrics.Recall):
     def __init__(self, threshold=0.5, name="recall", **kwargs):

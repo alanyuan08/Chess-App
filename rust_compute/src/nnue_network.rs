@@ -79,7 +79,7 @@ pub struct L1Classifier {
     // 16 * 4 bytes = 64 bytes
     pub l1_biases: [i32; 16],
 
-    // Output Layer (16 -> 1): 16 bytes + 4 bytes = 36 bytes
+    // Output Layer (16 -> 1): 16 bytes + 4 bytes = 20 bytes
     pub output_weights: [i8; 16],
     pub output_bias: i32,
 }
@@ -133,6 +133,9 @@ pub struct NnueInferenceBuffer {
     // 32 + 32 + 64 pading -> 128
     pub l3_inputs: [i8; 32],
     pub l4_inputs: [i8; 32],
+
+    // L1Classifer Inputs
+    pub l1_classifier_inputs: [i8; 16]
 }
 
 impl NnueInferenceBuffer {    
@@ -143,6 +146,8 @@ impl NnueInferenceBuffer {
         self.l2_inputs.fill(0);
         self.l3_inputs.fill(0);
         self.l4_inputs.fill(0);
+
+        self.l1_classifier_inputs.fill(0);
     }
 }
 
@@ -152,6 +157,8 @@ impl Default for NnueInferenceBuffer {
             l2_inputs: [0i8; 512],
             l3_inputs: [0i8; 32],
             l4_inputs: [0i8; 32],
+
+            l1_classifier_inputs: [0i8; 16]
         }
     }
 }
