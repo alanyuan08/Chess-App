@@ -27,4 +27,8 @@ features = ["abi3-py38"]
 
 [lib]
 name = "rust_compute"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[project]
+name = "uci"
+version = "0.1.0"

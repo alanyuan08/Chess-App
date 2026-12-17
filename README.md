@@ -4,11 +4,13 @@
 
 - **Presentation Layer:** Python PySide6 for drag and drop interface
   
-- **Compute Engine:** Rust Maturin for Adversarial Search - Negamax with Quiescence Search with advanced pruning techniques such as Killer Move Heuristics, Static Exchange Evaluation, Late Move Reduction, Principal Variation Search, and Null-Move Pruning.
+- **Compute Engine:** Rust Maturin for Adversarial Search - Negamax with Quiescence Search with advanced pruning techniques such as Killer Move Heuristics, Aspiration Window, Reverse Futility Pruning, Late Move Reduction, Principal Variation Search, Butterfly / Capture and Continuation History, and Null-Move Pruning. The engine uses Static Exchange Evaluation and Volatility Index for Move Ordering. 
 
-  The engine processes 18+ million nodes per second on Apple M4 Pro (8 Performance Threads) and averages 22+ depth on 10 second search. 
+The engine processes 16+ million nodes per second on Apple M4 Pro (8 Performance Threads) and averages 24+ depth on 10 second search. 
 
 - **Move Generation:** BitBoard for board representation and BitBoard Magic Number to calculate moves for sliding pieces. 
+
+- **Lazy SMP Multi-Threading:** Lazy SMP Multi-Threading for Multi-Thread Coordination 
 
 - **Evaluation:** Self-trained NNUE (Dual-Perspective HalfKA) using Lichess FEN -> Score Positions.
 
@@ -88,9 +90,32 @@ This yields a total of **230,777,250 unique positions**.
   * **Validation Size:** 11,528,617
   * **Batch Size:** 8,192 positions per step.
 - **Training Error:**
-  * **Average Centipawn Error for positons +/- 2.5 Pawn Units**: 25 Centipawns
+  * **Average Centipawn Error for positons +/- 2.5 Pawn Units**: 25 Centipawns 
 
-### 5. Synchronized Optimization Schedules
+## 5. Multi-Head NnuE Training
+
+This engine uses an innovative Multi-Head NNuE method that reuses the Accumulator Layer with a new hidden layer and output layer to detect if the position is quiet or side-to-move does not have a sequence of captures.
+
+- **L1 Hidden Layer 1:** Matrix transformation mapping $(256*2, 16)$ quantized to signed 8-bit weights (`i8`) and 32-bit biases (`i32`).
+
+- **Output Layer:** Combines $(16, 1)$ outputs down to a single evaluation scalar using 8-bit weights (`i8`) and 32-bit biases (`i32`).
+  - *Activation:* None
+
+- **Loss Function:** Binary Entropy Loss Function 
+
+- **Schedule & Batching Dynamics:** 
+  * **Total Duration:** 5 epochs.
+  * **Training Size:** 1,313,486,788
+  * **Validation Size:** 69,127,418
+  * **Batch Size:** 8,192 positions per step.
+
+- **NNuE Training:** Trained on [Lichess Fishnet Evals](https://huggingface.co/datasets/Lichess/fishnet-evals).
+
+- **Performance & Search Integration:**
+
+The volatility head achieves 72.69% validation accuracy and a 0.8445 PR-AUC. During search, raw quantized logits are thresholded at ± 1024 (corresponding to ± 1.0 in floating-point space, or ~73.1% and ~26.9% confidence probabilities) to classify positions into high-volatility, neutral, or verified-quiet regimes for adaptive pruning.
+
+## 6. Synchronized Optimization Schedules
 
 The network is trained using a three-stage optimization and data-filtering strategy designed to maximize positional accuracy inside a compact `32 -> 32` architecture:
 
@@ -100,7 +125,7 @@ The network is trained using a three-stage optimization and data-filtering strat
   * **Warmup (Epochs 1–3):** Trains on all positions (`strength = 0.0`) so the model first learns fundamental material values and decisive advantages.
   * **Annealing (Epochs 3–18):** Linearly ramps filtering strength from `0.0` to `1.0` using a Lorentzian keep-rate curve (`1 / (1 + (cp / scale_cp)^2)`), progressively discarding lopsided blowouts (`>500 cp`) so the narrow hidden layer focuses its capacity on subtle, balanced positions (`0–225 cp`).
 
-## 6. Playing Level
+## 7. Playing Level
 
 The Chess AI has been tested against ELO 3200+ Chess.com bots - Both the Chess.com and AlanBot engines are capped at 1.5 second evaluation time in a blitz setting as a smoke test. 
 
@@ -109,12 +134,12 @@ The Chess AI has been tested against ELO 3200+ Chess.com bots - Both the Chess.c
 
 - **Future Roadmap:** This engine has not been officially ratified by Computer Chess Rating Lists
 
-## 7. Running the App
+## 8. Running the App
 
 Playing as [black|white]
 - /run.sh [black|white]
 
-## 8. Contact
+## 9. Contact
 
 Alan Yuan
 

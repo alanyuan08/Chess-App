@@ -23,36 +23,11 @@ cd "$SCRIPT_DIR"
 
 mkdir -p ./data ./processed_shards
 
-for YEAR in $(seq 2013 2 2021); do
-    NEXT_YEAR=$((YEAR + 1))
+# 3. Download the files for both years -> Output ./data
+./download_q_search_shards.sh 
 
-    echo "=========================================================="
-    if [ "$NEXT_YEAR" -le 2021 ]; then
-        echo ">>> STARTING PIPELINE FOR YEARS: $YEAR and $NEXT_YEAR"
-    else
-        echo ">>> STARTING PIPELINE FOR YEAR: $YEAR"
-    fi
-    echo "=========================================================="
-
-    # 3. Download the files for both years -> Output ./data
-    ./download_q_search_shards.sh $YEAR
-    if [ "$NEXT_YEAR" -le 2021 ]; then
-        ./download_q_search_shards.sh $NEXT_YEAR
-    fi
-
-    # 4. Process the Positions -> Input ./data -> Output ./processed_shards
-    python dataset_exporter.py --cut
-
-    # Clean up raw shards to reclaim disk space before next batch
-    rm -f ./data/*.parquet ./data/*.part
-
-    # Clean up any leftover background Python processes
-    pkill -u $(whoami) -f dataset_nnue_q_search_exporter.py || true
-
-    echo ">>> COMPLETED BATCH STARTING: $YEAR"
-done
-
-echo "All years (2013 2021) processed!"
+# 4. Process the Positions -> Input ./data -> Output ./processed_shards
+python dataset_exporter.py --cut
 
 # 5. Data Parse + Mirror -> Input /processed_shards -> Output /data_dedup
 python global_dedup.py

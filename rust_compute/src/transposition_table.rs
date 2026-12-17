@@ -157,6 +157,14 @@ impl TranspositionTable {
         }
     }
 
+    pub fn clear(&self) {
+        let ptr = self.buckets.as_ptr() as *mut u8;
+        let total_bytes = self.buckets.len() * std::mem::size_of::<TtBucket>();
+        unsafe {
+            std::ptr::write_bytes(ptr, 0, total_bytes);
+        }
+    }
+
     // ========================================================================
     // THE DISTANCE-TO-MATE CONVERSION
     // ========================================================================
@@ -179,27 +187,29 @@ impl TranspositionTable {
     // Transposition Table Entries are unique for every key 
     // The 1/4 of the buckets is depth-preferred - 3/4 is always-replace 
     #[inline(always)]
-     pub fn probe(&self, key: u64, ply: i16) -> TTResult {
+    pub fn probe(&self, key: u64, ply: i16) -> TTResult {
         let bucket_idx = (key as usize) & self.mask;
         let bucket = &self.buckets[bucket_idx];
 
         for atomic_slot in &bucket.slots {
             let bits = atomic_slot.load(Ordering::Relaxed);
+            if bits == 0 {
+                continue;
+            }
+
             let entry = TTEntry::unpack(bits);
-                   
-            if entry.key == key {
+
+            if entry.key == key && entry.flag != HashFlag::EMPTY {
                 let mut local_score = entry.score;
 
                 let is_pos_mate = local_score >= MATE_THRESHOLD;
                 let is_neg_mate = local_score <= -MATE_THRESHOLD;
                 local_score = local_score - (is_pos_mate as i16 * ply) + (is_neg_mate as i16 * ply);
-                
                 // En Passant Offset
                 const EP_OFFSET_LOOKUP: [i8; 2] = [8, -8];
 
                 let is_ep = (entry.move_type == MoveFlag::ENPASSANT) as i8;
                 let is_white = (entry.end_sq > entry.start_sq) as usize;
-                
                 let adjustment = is_ep * EP_OFFSET_LOOKUP[is_white];
                 let capture_sq = (entry.end_sq as i8 + adjustment) as u8;
 
@@ -217,14 +227,14 @@ impl TranspositionTable {
                 };
             }
         }
-        
+
         TTResult::empty()
     }
 
-    // Key should be unique and is incremented once per move 
-    // Always replace older entries -> Starting position with 30+ positions will not be encountered again
-    // Depth-Preferred -> Replace if it defeats the deepest position
-    // Always-Replace -> Randomly replace an entry 
+    // Unified age-weighted replacement across all slots in the cache-line bucket:
+    // - Exact key matches always update in-place (preserving existing move if incoming `mv` is NULL_MOVE)
+    // - Empty slots (`bits == 0`) are claimed immediately
+    // - Otherwise, evicts the slot with the lowest `depth - 8 * age_diff` score
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn store(
@@ -239,11 +249,67 @@ impl TranspositionTable {
     ) {
         let bucket_idx = (hash as usize) & self.mask;
         let bucket = &self.buckets[bucket_idx];
-        let midpoint = SLOTS_PER_BUCKET / 4;
 
         let is_pos_mate = score >= MATE_THRESHOLD;
         let is_neg_mate = score <= -MATE_THRESHOLD;
         let adjusted_score = score + (is_pos_mate as i16 * ply) - (is_neg_mate as i16 * ply);
+
+        let mut target_idx = 0;
+        let mut lowest_value = i32::MAX;
+
+        for (i, atomic_slot) in bucket.slots.iter().enumerate() {
+            let bits = atomic_slot.load(Ordering::Relaxed);
+
+            // Empty slot: record as highest-priority victim (`i32::MIN`), keep scanning for duplicate key
+            if bits == 0 {
+                if lowest_value > i32::MIN {
+                    lowest_value = i32::MIN;
+                    target_idx = i;
+                }
+                continue;
+            }
+
+            let slot = TTEntry::unpack(bits);
+
+            // 1. Exact key match: enforce unique key per bucket
+            if slot.key == hash {
+                let is_stale = slot.age != age;
+                let meets_depth = depth >= slot.depth.saturating_sub(3);
+
+                if flag == HashFlag::EXACT || is_stale || meets_depth {
+                    // Preserve existing move if incoming write is a static cutoff (`NULL_MOVE`)
+                    let (start_sq, end_sq, move_type) = if mv == ForwardMove::NULL_MOVE {
+                        (slot.start_sq, slot.end_sq, slot.move_type)
+                    } else {
+                        (mv.start_sq, mv.end_sq, mv.move_type)
+                    };
+
+                    let packed_update = TTEntry {
+                        key: hash,
+                        start_sq,
+                        end_sq,
+                        move_type,
+                        score: adjusted_score,
+                        depth,
+                        flag,
+                        age,
+                    }
+                    .pack();
+
+                    atomic_slot.store(packed_update, Ordering::Relaxed);
+                }
+                return;
+            }
+
+            // 2. Age-weighted victim score: `depth - 8 * age_diff`
+            let age_diff = (age.wrapping_sub(slot.age) as u8) as i32;
+            let slot_value = (slot.depth as i32) - (8 * age_diff);
+
+            if slot_value < lowest_value {
+                lowest_value = slot_value;
+                target_idx = i;
+            }
+        }
 
         let packed_new = TTEntry {
             key: hash,
@@ -257,56 +323,6 @@ impl TranspositionTable {
         }
         .pack();
 
-        // Track best replacement candidate in Tier 1 (0..midpoint) while scanning for an exact key match
-        let mut best_idx = midpoint + (((hash >> 12) as usize) % (SLOTS_PER_BUCKET - midpoint));
-        let mut lowest_priority = i32::MAX;
-
-        for (i, atomic_slot) in bucket.slots.iter().enumerate() {
-            let bits = atomic_slot.load(Ordering::Relaxed);
-
-            // Empty slot inside Tier 1 claims immediately if no duplicate key exists later
-            if bits == 0 {
-                if i < midpoint && lowest_priority > -1 {
-                    best_idx = i;
-                    lowest_priority = -1;
-                }
-                continue;
-            }
-
-            let slot = TTEntry::unpack(bits);
-
-            // 1. Exact key match: enforce unique key per bucket
-            if slot.key == hash {
-                let is_stale = slot.age != age;
-                let is_tier2 = i >= midpoint;
-                let meets_depth = depth >= slot.depth;
-
-                if is_stale || is_tier2 || meets_depth {
-                    atomic_slot.store(packed_new, Ordering::Relaxed);
-                }
-                return;
-            }
-
-            // 2. Score Tier 1 replacement candidates: stale entries (age != slot.age) rank below all current-age entries
-            if i < midpoint {
-                let age_bonus = ((slot.age == age) as i32) * 256;
-                let priority = age_bonus + (slot.depth as i32);
-
-                if priority < lowest_priority {
-                    lowest_priority = priority;
-                    best_idx = i;
-                }
-            }
-        }
-
-        // Write to the winning Tier 1 victim (if empty, stale, or shallower) or fall back to Tier 2 always-replace slot
-        let tier1_accepts = lowest_priority < 256 + (depth as i32);
-        let final_idx = if tier1_accepts {
-            best_idx
-        } else {
-            midpoint + (((hash >> 12) as usize) % (SLOTS_PER_BUCKET - midpoint))
-        };
-
-        bucket.slots[final_idx].store(packed_new, Ordering::Relaxed);
+        bucket.slots[target_idx].store(packed_new, Ordering::Relaxed);
     }
 }
