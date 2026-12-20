@@ -381,18 +381,17 @@ def run_parquet_cleaning_pass(
         ):
             if cut:
                 # Skip ambiguous 41..69 cp gray-zone positions (-1.0)
-                if volatility_target < 0.0:
+                if volatility_target < 0:
                     continue
 
-                # Subsample clearly quiet positions (<= 40 cp -> 0.05) at 25% to balance classes,
-                # while keeping 100% of noisy positions (>= 70 cp -> 0.95)
-                if volatility_target <= 0.051 and random.random() >= 0.25:
+                QUIET_KEEP_RATE = 0.3
+                if volatility_target < 0.5 and random.random() >= QUIET_KEEP_RATE:
                     continue
 
                 active_player_target = volatility_target
             else:
                 # Hard filter for static NNUE training: reject >= 55 cp volatile positions
-                if volatility_target >= 0.50:
+                if volatility_target >= 0.5:
                     continue
 
             active_indices, passive_indices = parse_fen_to_features(fen_str)

@@ -20,7 +20,7 @@ pub fn compute_volatility_batch_qsearch(
     model_path: String,
     l1_model_path: String,
     cut: bool,
-) -> PyResult<Vec<f32>> {
+) -> PyResult<Vec<i32>> {
     init_attack_tables();
 
     let nnue_ref = load_eval_nnue(&model_path).map_err(PyRuntimeError::new_err)?;
@@ -38,10 +38,10 @@ pub fn compute_volatility_batch_qsearch(
                 |worker, fen| {
                     worker
                         .compute_volatility_target(fen, cut)
-                        .unwrap_or(-1.0)
+                        .unwrap_or(-1)
                 },
             )
-            .collect::<Vec<f32>>()
+            .collect::<Vec<i32>>()
     });
 
     Ok(results)

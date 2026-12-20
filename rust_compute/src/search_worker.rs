@@ -186,7 +186,7 @@ impl SearchWorker {
         total / 3
     }
 
-    pub fn compute_volatility_target(&mut self, fen: &str, cut: bool) -> Option<f32> {
+    pub fn compute_volatility_target(&mut self, fen: &str, cut: bool) -> Option<i32> {
         self.position_stack_len = 0;
         self.history_index = 0;
         self.age = self.age.wrapping_add(1);
@@ -195,19 +195,47 @@ impl SearchWorker {
         let static_a: i16 = self.static_eval();
 
         if cut {
-            // Classifier dataset mode (`cut == true`):
-            // Symmetric dead-zone window [static_a + 40, static_a + 70] centered on 55 cp
-            let alpha = static_a.saturating_add(40);
-            let beta = static_a.saturating_add(70);
-            let q_score = self.quiescence_search(alpha, beta, 0, 0).score;
-
-            if q_score <= alpha {
-                Some(0.05) // Clearly quiet (<= 40 cp swing)
-            } else if q_score >= beta {
-                Some(0.95) // Clearly noisy (>= 70 cp swing)
-            } else {
-                None // Drop ambiguous 41..69 cp gray zone
+            // Drop Check
+            if self.chess_board.is_in_check() {
+                return None;
             }
+
+            // Classifier dataset mode (`cut == true`):
+            // Symmetric dead-zone window [static_a + 20, static_a + 100]
+            let alpha = static_a.saturating_add(20);
+            let beta = static_a.saturating_add(100);
+            let stm_q = self.quiescence_search(alpha, beta, 0, 0).score;
+            if stm_q >= beta {
+                return Some(1);
+            }
+
+            // Check Opponent Q-search
+            let null_move = ForwardMove::NULL_MOVE;
+            self.move_stack[0] = (BoardPiece::NONE, 0);
+            self.process_forward_move(null_move);
+
+            // Drop Opponent in Check Oppositions
+            if self.chess_board.is_in_check() {
+                return None;
+            }
+
+            // Now at ply = 1 from opponent's perspective
+            let opp_static: i16 = self.static_eval();
+            let opp_alpha = opp_static.saturating_add(20);
+            let opp_beta = opp_static.saturating_add(100);
+            let opp_q = self.quiescence_search(opp_alpha, opp_beta, 1, 0).score;
+            if opp_q >= opp_beta {
+                return Some(1);
+            }
+
+            let stm_swing = stm_q.saturating_sub(static_a);
+            let opp_swing = opp_q.saturating_sub(opp_static);
+            if opp_swing <= 20 && stm_swing <= 20 {
+                Some(0)
+            } else {
+                None // Drop ambiguous 21..99 cp gray zone
+            }
+
         } else {
             // Main NNUE value dataset mode (`cut == false`):
             // Fast zero-window scout search at exactly 55 cp [static_a + 54, static_a + 55]
@@ -216,9 +244,9 @@ impl SearchWorker {
             let q_score = self.quiescence_search(alpha, beta, 0, 0).score;
 
             if q_score >= beta {
-                Some(1.0) // Volatile (>= 55 cp swing) -> reject in Python
+                Some(1) // Volatile (>= 55 cp swing) -> reject in Python
             } else {
-                Some(0.0) // Safe (< 55 cp swing) -> keep in Python
+                Some(0) // Safe (< 55 cp swing) -> keep in Python
             }
         }
     }
@@ -309,15 +337,16 @@ impl SearchWorker {
     fn get_aspiration_delta(score: i16, root_volatility_logit: i32) -> i16 {
         let abs_score = score.saturating_abs();
 
-        // < -8192 = verified quiet state (zero tactical captures -> tighten by -12 cp)
-        // > +8192 = verified hanging pieces / tactical tension (widen by +25 cp)
-        let volatility_adj = -((root_volatility_logit < -8192) as i16) * 12
+        // < -8192 = verified quiet state (tighten by -8 cp -> 25 cp floor)
+        // > +8192 = verified tactical tension (widen by +25 cp -> 58 cp base)
+        let volatility_adj = -((root_volatility_logit < -8192) as i16) * 8
             + ((root_volatility_logit > 8192) as i16) * 25;
 
-        35 + ((abs_score > 100) as i16) * 10
-           + ((abs_score > 250) as i16) * 20
-           + ((abs_score > 450) as i16) * 30
-           + volatility_adj
+        // 33 cp base inside +-150 cp (respecting ~30 cp MAE), then +1 cp per 8 cp above 150 cp
+        let excess_score = abs_score.saturating_sub(150);
+        let dynamic_pad = (excess_score >> 3).min(75);
+
+        33 + dynamic_pad + volatility_adj
     }
     
     // Search Entry Point
@@ -335,6 +364,8 @@ impl SearchWorker {
             let _ = self.static_eval();
             self.capture_volatility()
         };
+
+        println!("Capture Volatility {}", root_volatility_logit);
 
         let mut best_move_overall: ForwardMove = ForwardMove::NULL_MOVE;
         let mut prev_best_move: ForwardMove = ForwardMove::NULL_MOVE;
@@ -764,10 +795,15 @@ impl SearchWorker {
         let is_high_volatility = volatility_logit > 8192;
 
         // 4. Reverse Futility Pruning (Non-PV nodes, capture-settled & fortress-aware margin)
-        let is_high_confidence = (static_eval.abs() <= 150) && is_super_quiet;
+        let abs_eval = static_eval.saturating_abs();
+        let is_high_confidence = (abs_eval <= 150) && is_super_quiet;
         let hc = is_high_confidence as i16;
-        let extreme_score_pad = ((static_eval.abs() > 250) as i16) * 45;
-        let max_rfp_depth = 3 + (hc as i8);
+
+        // Above 150 cp, NNUE variance expands from ~30 cp to ~45+ cp -> add progressive safety pad
+        let score_uncertainty_pad = ((abs_eval > 150) as i16) * 25
+            + ((abs_eval > 250) as i16) * 35;
+
+        let max_rfp_depth = 3 + (hc as i8); // Depth 4 when inside +-150 cp & verified quiet, else Depth 3
 
         let ply_idx = (ply as usize) & 127;
 
@@ -776,11 +812,11 @@ impl SearchWorker {
             && !king_in_check
             && beta.abs() < MATE_THRESHOLD
         {
-            // Add a small tactical pad when capture volatility is elevated (> +0.50 logit = +512)
-            let capture_volatility_pad = (is_high_volatility as i16) * 30;
-            let rfp_margin = ((70 - hc * 20) * depth as i16)
+            // Add tactical pad when capture volatility logit > +0.50 (+4096 at 8192 scale)
+            let capture_volatility_pad = (is_high_volatility as i16) * 35;
+            let rfp_margin = ((70 - hc * 15) * depth as i16)
                 + (45 - hc * 5)
-                + extreme_score_pad
+                + score_uncertainty_pad
                 + capture_volatility_pad;
             
             if static_eval - rfp_margin >= beta {
@@ -904,12 +940,18 @@ impl SearchWorker {
         );
 
          // 6. Move Search Loop
-        let is_high_confidence = (static_eval.abs() <= 150) && is_super_quiet;
+        let abs_eval = static_eval.saturating_abs();
+        let is_high_confidence = (abs_eval <= 150) && is_super_quiet;
         let can_prune_safely = !is_pv & !king_in_check & (alpha.abs() < MATE_THRESHOLD - 256);
 
         // Futility Pruning (depth <= 2): skip quiet moves that cannot bridge the score deficit to alpha
         let can_fp = can_prune_safely & (depth <= 2);
-        let futility_margin = 80 + (depth as i16) * 70 - (is_super_quiet as i16) * 15;
+        let fp_uncertainty_pad = ((abs_eval > 150) as i16) * 20
+            + (is_high_volatility as i16) * 25;
+        let futility_margin = 80
+            + (depth as i16) * 70
+            - (is_super_quiet as i16) * 15
+            + fp_uncertainty_pad;
         let can_static_fp = can_fp && (static_eval + futility_margin <= alpha);
 
         // Late Move Pruning (LMP):

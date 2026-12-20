@@ -24,7 +24,7 @@ SCALE_MAX = 1.0                # Bounded Clipped ReLU limit
 # --- Step-Based Architecture Configuration ---
 # Auto-calculate exact step parameters from compiled files
 BATCH_SIZE = 8192
-TOTAL_EPOCHS = 5
+TOTAL_EPOCHS = 10
 
 # Mixed Data Sets
 CLEAN_DATASET_DIR = "./balanced_shards" 
@@ -81,6 +81,7 @@ class AggressiveMemoryCleanup(keras.callbacks.Callback):
     def on_epoch_end(self, epoch, logs=None):
         gc.collect() 
 
+@keras.saving.register_keras_serializable()
 class L1Classifier(Model):
     def __init__(
         self,
@@ -93,7 +94,6 @@ class L1Classifier(Model):
         self.input_features = input_features
         self.nnue_path = nnue_path
         self.scale_max = scale_max
-        self.max_active_features = MAX_ACTIVE_FEATURES
 
         # --- Load Frozen Accumulator ---
         acc_elements = self.input_features * 256
@@ -157,50 +157,27 @@ class L1Classifier(Model):
         active_input = inputs["active_features"]
         passive_input = inputs["passive_features"]
 
-        a_mask = keras.ops.expand_dims(keras.ops.cast(active_input != 0, "float32"), -1)
-        p_mask = keras.ops.expand_dims(keras.ops.cast(passive_input != 0, "float32"), -1)
-
-        a_embed = self.embedding_layer(active_input) * a_mask
-        p_embed = self.embedding_layer(passive_input) * p_mask
-
-        a_act = keras.ops.clip(keras.ops.sum(a_embed, axis=1), 0.0, self.scale_max)
-        p_act = keras.ops.clip(keras.ops.sum(p_embed, axis=1), 0.0, self.scale_max)
+        a_act = keras.ops.clip(
+            keras.ops.sum(self.embedding_layer(active_input), axis=1),
+            0.0,
+            self.scale_max,
+        )
+        p_act = keras.ops.clip(
+            keras.ops.sum(self.embedding_layer(passive_input), axis=1),
+            0.0,
+            self.scale_max,
+        )
 
         merged = self.concat([a_act, p_act])  # 512 features
         x2_act = keras.ops.clip(self.dense2(merged), 0.0, self.scale_max)
 
-        return self.noisy_gate(x2_act)  # Raw logits
+        return self.noisy_gate(x2_act)
 
-    def train_step(self, data):
-        x, y = data
-        with tf.GradientTape() as tape:
-            y_pred = self(x, training=True)
-            loss = self.compute_loss(x=x, y=y, y_pred=y_pred)
+    @property
+    def metrics(self):
+        # Register loss_tracker alongside compiled metrics so Keras resets it every epoch
+        return [self.loss_tracker] + super().metrics
 
-        gradients = tape.gradient(loss, self.trainable_variables)
-        self.optimizer.apply_gradients(zip(gradients, self.trainable_variables))
-
-        for metric in self.metrics:
-            if metric.name != "loss":
-                metric.update_state(y, y_pred)
-
-        results = {m.name: m.result() for m in self.metrics if m.name != "loss"}
-        results["loss"] = loss
-        return results
-
-    def test_step(self, data):
-        x, y = data
-        y_pred = self(x, training=False)
-        loss = self.compute_loss(x=x, y=y, y_pred=y_pred)
-
-        for metric in self.metrics:
-            if metric.name != "loss":
-                metric.update_state(y, y_pred)
-
-        results = {m.name: m.result() for m in self.metrics if m.name != "loss"}
-        results["loss"] = loss
-        return results
-    
 # --- Export L1-Resident Classifier Weights for Rust ---
 def export_l1_classifier_for_rust(model, file_path="l1_classifier.nnue"):
     with open(file_path, "wb") as f:
@@ -281,7 +258,12 @@ def train_nnue_on_fens():
 
     model.compile(
         optimizer=optimizer,
-        loss=keras.losses.BinaryCrossentropy(from_logits=True),
+        loss=keras.losses.BinaryFocalCrossentropy(
+            apply_class_balancing=True,  # Automatically upweights the minority (noisy) class
+            alpha=0.50,
+            gamma=2.0,                   # Focusing power: 2.0 aggressively penalizes missed tactical positions
+            from_logits=True,
+        ),
         metrics=[
             keras.metrics.BinaryAccuracy(threshold=0.0, name="acc"),
             keras.metrics.AUC(from_logits=True, curve="PR", name="pr_auc"),
