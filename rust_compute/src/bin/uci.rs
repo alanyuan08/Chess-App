@@ -143,7 +143,7 @@ fn handle_position(game: &ChessGame, args: &[&str]) -> bool {
 }
 
 fn main() {
-    init_attack_tables();
+    ChessGame::init_attack_tables();
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
