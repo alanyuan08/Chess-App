@@ -7,7 +7,6 @@ use std::thread;
 
 use crate::bishop_mask::*;
 use crate::rook_mask::*;
-use crate::lmr_table::*;
 use crate::transposition_table::*;
 use crate::search_worker::*;
 use crate::parser::*;
@@ -316,5 +315,4 @@ impl ChessGame {
 pub fn init_attack_tables() {
     init_bishop_attacks();
     init_rook_attacks();
-    let _ = *LMR_TABLE;
 }
