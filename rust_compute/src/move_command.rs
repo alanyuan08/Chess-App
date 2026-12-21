@@ -1,3 +1,8 @@
+use std::cell::UnsafeCell;
+
+pub(crate) struct AttackTable<const N: usize>(pub(crate) UnsafeCell<[u64; N]>);
+unsafe impl<const N: usize> Sync for AttackTable<N> {}
+
 #[derive(Debug, Clone, Copy)]
 #[repr(C)] // 6 Bytes
 pub struct ForwardMove {
@@ -18,7 +23,6 @@ impl ForwardMove {
         pv_score: 0,
     };
 
-    #[inline(always)]
     pub fn is_quiet(&self) -> bool {
         matches!(
             self.move_type,
@@ -167,12 +171,10 @@ pub const TIER_BONUS: [i16; 2] = [-10_000, 10_000];
 impl BoardPiece {
     /// Maps the BoardPiece enum to a 0..11 integer matching your Python layout.
     /// Panic-free optimization since we filter out NONE at call sites.
-    #[inline(always)]
     pub fn to_nnue_type(self) -> u8 {
         (self as u8) - 1
     }
 
-    #[inline(always)]
     pub fn to_victim_type(self) -> u8 {
         self.to_nnue_type() % 6
     }
@@ -198,7 +200,6 @@ pub const KING_BUCKET_MAP: [u8; 64] = [
 
 /// Computes the unique index [0..22528] for a piece from a specific player's perspective.
 /// Returns `None` if the piece is a King, signaling that it should not be added to the features.
-#[inline(always)]
 pub fn get_feature_index(
     king_sq: u8, 
     piece: BoardPiece, 

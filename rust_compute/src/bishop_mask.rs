@@ -1,4 +1,6 @@
-use std::sync::LazyLock;
+use std::cell::UnsafeCell;
+use std::sync::Once;
+
 use crate::move_command::*;
 use crate::chess_board::*;
 use arrayvec::ArrayVec;
@@ -40,19 +42,6 @@ pub const BISHOP_OFFSETS: [u64; 64] = {
     offset
 };
 
-// Compute at Bishop Magic at Runtime.
-pub static BISHOP_MAGIC: LazyLock<[u64; 64]> = LazyLock::new(|| {
-    let mut magic_number = [0u64; 64];
-
-    let mut i = 0;
-    while i < 64 {
-        magic_number[i] = compute_bishop_magic(i);
-        i += 1;
-    }
-
-    magic_number
-});
-
 /// Computes the total size of the bishop attack table
 const fn bishop_table_size() -> usize {
     let mut total = 0;
@@ -64,46 +53,68 @@ const fn bishop_table_size() -> usize {
     total
 }
 
-// Compute Bishop Attack after Bishop Magic is computed
 pub const BISHOP_ATTACK_SIZE: usize = bishop_table_size();
 
-pub static BISHOP_ATTACKS: LazyLock<Box<[u64; BISHOP_ATTACK_SIZE]>> = LazyLock::new(|| {
-    let mut bishop_attack = Box::new([0u64; BISHOP_ATTACK_SIZE]);
+static BISHOP_MAGIC: AttackTable<64> = AttackTable(UnsafeCell::new([0; 64]));
+static BISHOP_ATTACKS: AttackTable<BISHOP_ATTACK_SIZE> =
+    AttackTable(UnsafeCell::new([0; BISHOP_ATTACK_SIZE]));
+static INIT_BISHOP: Once = Once::new();
 
-    for i in 0..64 {
-        let magic_number = BISHOP_MAGIC[i];
-        let shift = BISHOP_SHIFT[i];
+/// Initializes `BISHOP_MAGIC` and `BISHOP_ATTACKS` exactly once across all threads.
+/// Call this at the top of `main()` (and optionally at the start of tests).
+pub fn init_bishop_attacks() {
+    INIT_BISHOP.call_once(|| {
+        unsafe {
+            // SAFETY: `Once::call_once` guarantees exclusive access to both inner arrays
+            // while initializing, and blocks any concurrent callers until finished.
+            let magic_numbers = &mut *BISHOP_MAGIC.0.get();
+            let bishop_attack = &mut *BISHOP_ATTACKS.0.get();
 
-        let mask = BISHOP_MASKS[i];
-        let offset = BISHOP_OFFSETS[i];
+            for i in 0..64 {
+                let magic_number = compute_bishop_magic(i);
+                magic_numbers[i] = magic_number;
 
-        let mut board = mask;
-        loop {
-            let index = (board.wrapping_mul(magic_number)) >> (64 - shift);
-            let attack = compute_bishop_attacks(i, board);
-            bishop_attack[(offset + index) as usize] = attack;
+                let shift = BISHOP_SHIFT[i];
+                let mask = BISHOP_MASKS[i];
+                let offset = BISHOP_OFFSETS[i];
 
-            if board == 0 { break; }
-            board = board.wrapping_sub(1) & mask;
+                let mut board = mask;
+                loop {
+                    let index = (board.wrapping_mul(magic_number)) >> (64 - shift);
+                    let attack = compute_bishop_attacks(i, board);
+                    bishop_attack[(offset + index) as usize] = attack;
+
+                    if board == 0 {
+                        break;
+                    }
+                    board = board.wrapping_sub(1) & mask;
+                }
+            }
         }
-    }
-
-    bishop_attack
-});
+    });
+}
 
 // Retrieve the Bishop Attack Paths for board / position
 pub fn bishop_attack_paths(sq: u8, board: u64) -> u64 {
+    debug_assert!(
+        INIT_BISHOP.is_completed(),
+        "init_bishop_attacks() must be called before lookup"
+    );
+
     unsafe {
-        // SAFETY: Assumes `sq` is always within bounds (0..64) for all global arrays,
-        // and the computed index fits within the total size of `BISHOP_ATTACKS`.
-        let magic_number = *BISHOP_MAGIC.get_unchecked(sq as usize);
+        // SAFETY: `sq` is in 0..64, `INIT_BISHOP` has completed initialization,
+        // and no thread mutates `BISHOP_MAGIC` or `BISHOP_ATTACKS` after initialization.
+        let magics = &*BISHOP_MAGIC.0.get();
+        let table = &*BISHOP_ATTACKS.0.get();
+
+        let magic_number = *magics.get_unchecked(sq as usize);
         let shift = *BISHOP_SHIFT.get_unchecked(sq as usize);
         let mask = *BISHOP_MASKS.get_unchecked(sq as usize);
         let offset = *BISHOP_OFFSETS.get_unchecked(sq as usize);
 
         let index = ((board & mask).wrapping_mul(magic_number)) >> (64 - shift);
 
-        *BISHOP_ATTACKS.get_unchecked((offset + index) as usize)
+        *table.get_unchecked((offset + index) as usize)
     }
 }
 

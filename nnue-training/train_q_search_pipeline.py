@@ -23,8 +23,8 @@ SCALE_MAX = 1.0                # Bounded Clipped ReLU limit
 
 # --- Step-Based Architecture Configuration ---
 # Auto-calculate exact step parameters from compiled files
-BATCH_SIZE = 8192
-TOTAL_EPOCHS = 10
+BATCH_SIZE = 2048
+TOTAL_EPOCHS = 4
 
 # Mixed Data Sets
 CLEAN_DATASET_DIR = "./balanced_shards" 
@@ -173,11 +173,6 @@ class L1Classifier(Model):
 
         return self.noisy_gate(x2_act)
 
-    @property
-    def metrics(self):
-        # Register loss_tracker alongside compiled metrics so Keras resets it every epoch
-        return [self.loss_tracker] + super().metrics
-
 # --- Export L1-Resident Classifier Weights for Rust ---
 def export_l1_classifier_for_rust(model, file_path="l1_classifier.nnue"):
     with open(file_path, "wb") as f:
@@ -241,14 +236,14 @@ def train_nnue_on_fens():
     )
 
     total_steps = STEPS_PER_EPOCH * TOTAL_EPOCHS
-    warmup_steps = 2000
+    warmup_steps = STEPS_PER_EPOCH * 0.2
 
     lr_schedule = keras.optimizers.schedules.CosineDecay(
         initial_learning_rate=1e-5,
         decay_steps=total_steps - warmup_steps,
-        warmup_target=3e-3,
+        warmup_target=6e-3,
         warmup_steps=warmup_steps,
-        alpha=1e-5 / 3e-3,
+        alpha=1e-5 / 6e-3,
     )
 
     optimizer = keras.optimizers.AdamW(
@@ -258,12 +253,7 @@ def train_nnue_on_fens():
 
     model.compile(
         optimizer=optimizer,
-        loss=keras.losses.BinaryFocalCrossentropy(
-            apply_class_balancing=True,  # Automatically upweights the minority (noisy) class
-            alpha=0.50,
-            gamma=2.0,                   # Focusing power: 2.0 aggressively penalizes missed tactical positions
-            from_logits=True,
-        ),
+        loss=keras.losses.BinaryCrossentropy(from_logits=True),
         metrics=[
             keras.metrics.BinaryAccuracy(threshold=0.0, name="acc"),
             keras.metrics.AUC(from_logits=True, curve="PR", name="pr_auc"),

@@ -14,7 +14,6 @@ const RANK_8: u64 = 0xFF00_0000_0000_0000;
 const EN_PASSANT_PV_SCORE: i16 = 10_900;
 
 // Return Squares that could be attacked / Used for King Safety
-#[inline(always)]
 pub fn white_pawn_attacks(white_pawns: u64) -> u64 {
     // Left capture (North-West): shift 7, source pawns cannot be on the A-file
     let captures_left = (white_pawns & NOT_A_FILE) << 7;
@@ -25,7 +24,6 @@ pub fn white_pawn_attacks(white_pawns: u64) -> u64 {
     captures_left | captures_right
 }
 
-#[inline(always)]
 pub fn black_pawn_attacks(black_pawns: u64) -> u64 {
     // Left capture (South-West): shift 9, source pawns cannot be on the A-file
     let captures_left = (black_pawns & NOT_A_FILE) >> 9;

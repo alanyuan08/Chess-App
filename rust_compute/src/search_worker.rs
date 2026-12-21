@@ -122,7 +122,6 @@ impl SearchWorker {
         }
     }
 
-    #[inline]
     pub fn update_continuation_history(
         &mut self,
         ply_idx: usize,
@@ -161,7 +160,6 @@ impl SearchWorker {
 
     /// Returns the combined quiet history score normalized to [-350, 350]
     /// so quiet history never outranks Killer Moves (K0 = 500, K1 = 400).
-    #[inline(always)]
     pub fn get_quiet_history_score(
         &self,
         stm: usize,
@@ -214,7 +212,7 @@ impl SearchWorker {
             self.move_stack[0] = (BoardPiece::NONE, 0);
             self.process_forward_move(null_move);
 
-            // Drop Opponent in Check Oppositions
+            // Guard against illegal/corrupted FENs where the non-moving side was already in check
             if self.chess_board.is_in_check() {
                 return None;
             }
@@ -251,13 +249,11 @@ impl SearchWorker {
         }
     }
 
-    #[inline(always)]
     fn add_history_gravity(entry: &mut i16, bonus: i32) {
         let clamped = bonus.clamp(-MAX_HISTORY, MAX_HISTORY);
         *entry += (clamped - (*entry as i32 * clamped.abs()) / MAX_HISTORY) as i16;
     }
 
-    #[inline]
     pub fn update_capture_history(
         &mut self,
         depth: i32,
@@ -284,14 +280,12 @@ impl SearchWorker {
         self.butterfly_history = [[[0; 64]; 64]; 2];
     }
 
-    #[inline]
     pub fn age_butterfly_history(&mut self) {
         for entry in self.butterfly_history.as_flattened_mut().as_flattened_mut() {
             *entry >>= 1;
         }
     }
 
-    #[inline]
     fn age_capture_history(&mut self) {
         for victim in self.capture_history.as_flattened_mut().as_flattened_mut() {
             *victim >>= 1;
@@ -300,7 +294,6 @@ impl SearchWorker {
         
     /// Gravity formula: adds `bonus` while smoothly clamping entries within [-350, 350]
     /// so quiet history never outranks Killer Moves (K0 = 500, K1 = 400).
-    #[inline(always)]
     fn update_history_entry(entry: &mut i16, bonus: i32) {
         let clamped_bonus = bonus.clamp(-40, 40);
         let current = *entry as i32;
@@ -308,7 +301,6 @@ impl SearchWorker {
     }
 
     /// Call inside `negamax` when a quiet move (`forward_move.is_quiet()`) causes a beta cutoff (`alpha >= beta`).
-    #[inline]
     pub fn update_butterfly_history(
         &mut self,
         stm: usize,
@@ -333,7 +325,6 @@ impl SearchWorker {
         }
     }
 
-    #[inline(always)]
     fn get_aspiration_delta(score: i16, root_volatility_logit: i32) -> i16 {
         let abs_score = score.saturating_abs();
 
@@ -473,26 +464,22 @@ impl SearchWorker {
     }
 
     // Call this when entering a node (making a move)
-    #[inline(always)]
     fn push_position(&mut self) {
         let hash = self.chess_board.zobrist_hash();
         self.traversed_positions[self.position_stack_len] = hash;
         self.position_stack_len += 1;
     }
 
-    #[inline(always)]
     fn push_null_position(&mut self) {
         self.traversed_positions[self.position_stack_len] = 0;
         self.position_stack_len += 1;
     }
     
-    #[inline(always)]
     fn pop_position(&mut self) {
         self.position_stack_len -= 1;
     }
 
     // Fast linear scan inside the L1 CPU cache stepping by 2
-    #[inline(always)]
     fn is_three_move_repetition(&self, ply: i16) -> bool {
         let len = self.position_stack_len;
         if len < 5 {
@@ -584,7 +571,6 @@ impl SearchWorker {
 
     // A simple, linear-logarithmic approximation using integer division:
     // R increases slowly as depth and move count grow.
-    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn get_reduced_depth(
         &self,
@@ -647,7 +633,6 @@ impl SearchWorker {
     }
 
     // StockFish NMP Reduction algorithm
-    #[inline]
     fn calculate_nmp_reduction(&self, depth: i8, static_eval: i16, beta: i16) -> i8 {
         let base_reduction = 3 + (depth / 4);
         let eval_bonus = ((static_eval - beta) / 200).clamp(0, 3);
@@ -656,13 +641,11 @@ impl SearchWorker {
     }
 
     // Static Eval
-    #[inline]
     fn static_eval(&mut self) -> i16 {
         self.chess_board.evaluate(&self.board_accumulator, &mut self.thread_buffer)
     }
 
     // L1-Resident Tactical Capture Volatility Gate (reuses `thread_buffer.l1_output` filled by `static_eval()`)
-    #[inline]
     fn capture_volatility(&mut self) -> i32 {
         self.chess_board.forward_logit(&mut self.thread_buffer)
     }

@@ -143,6 +143,8 @@ fn handle_position(game: &ChessGame, args: &[&str]) -> bool {
 }
 
 fn main() {
+    init_attack_tables();
+
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -197,9 +199,7 @@ fn main() {
                 }
             }
             "isready" => {
-                if game.is_none() {
-                    game = Some(Arc::new(ChessGame::init_with_hash(threads, hash_mb, 10)));
-                }
+                game.get_or_insert_with(|| Arc::new(ChessGame::init_with_hash(threads, hash_mb, 10)));
                 writeln!(stdout, "readyok").unwrap();
             }
             "ucinewgame" => {

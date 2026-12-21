@@ -103,6 +103,8 @@ impl ChessGame {
     #[new]
     #[pyo3(signature = (thread_count = 8, search_time_limit = 10, hash_mb = None))]
     fn new(thread_count: usize, search_time_limit: u64, hash_mb: Option<usize>) -> Self {
+        init_attack_tables();
+        
         match hash_mb {
             Some(mb) => Self::init_with_hash(thread_count, mb, search_time_limit),
             None => Self::init(thread_count, search_time_limit),
@@ -136,13 +138,13 @@ impl ChessGame {
         let thread_count = thread_count.max(1);
         let search_time_limit = search_time_limit.max(1);
         let cache_mb = recommended_cache_mb(thread_count, search_time_limit);
+
+        init_attack_tables();
         Self::init_with_hash(thread_count, cache_mb, search_time_limit)
     }
 
     // Exact UCI constructor (honors `setoption name Hash` and `Threads` directly)
     pub fn init_with_hash(thread_count: usize, hash_mb: usize, default_time_limit: u64) -> Self {
-        init_attack_tables();
-
         let thread_count = thread_count.max(1);
         let cache_mb = hash_mb.max(1);
         let search_time_limit = default_time_limit.max(1);
@@ -312,7 +314,7 @@ impl ChessGame {
 }
 
 pub fn init_attack_tables() {
-    let _ = *BISHOP_ATTACKS;
-    let _ = *ROOK_ATTACKS;
+    init_bishop_attacks();
+    init_rook_attacks();
     let _ = *LMR_TABLE;
 }

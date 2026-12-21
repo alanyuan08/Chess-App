@@ -12,7 +12,6 @@ pub struct BoardAccumulators {
 }
 
 impl Default for BoardAccumulators {
-    #[inline(always)]
     fn default() -> Self {
         Self {
             white: [0i16; 512],

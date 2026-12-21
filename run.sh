@@ -12,8 +12,15 @@ pip install --upgrade pip
 pip install .
 
 # Build Rust
-cargo clean
-RUSTFLAGS="-C target-cpu=native" maturin develop --release
+PGO_PROFILE="$(pwd)/.pgo-data/merged.profdata"
+
+if [ -f "$PGO_PROFILE" ]; then
+    echo "Using PGO profile data from $PGO_PROFILE..."
+    RUSTFLAGS="-C target-cpu=native -C profile-use=$PGO_PROFILE" maturin develop --release
+else
+    echo "No PGO profile found. Building standard native release..."
+    RUSTFLAGS="-C target-cpu=native" maturin develop --release
+fi
 
 python --version
 

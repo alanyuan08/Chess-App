@@ -186,7 +186,6 @@ impl TranspositionTable {
 
     // Transposition Table Entries are unique for every key 
     // The 1/4 of the buckets is depth-preferred - 3/4 is always-replace 
-    #[inline(always)]
     pub fn probe(&self, key: u64, ply: i16) -> TTResult {
         let bucket_idx = (key as usize) & self.mask;
         let bucket = &self.buckets[bucket_idx];
@@ -235,7 +234,6 @@ impl TranspositionTable {
     // - Exact key matches always update in-place (preserving existing move if incoming `mv` is NULL_MOVE)
     // - Empty slots (`bits == 0`) are claimed immediately
     // - Otherwise, evicts the slot with the lowest `depth - 8 * age_diff` score
-    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn store(
         &self,

@@ -223,7 +223,6 @@ impl ChessBoard {
     }
     
     // Null Move Pruning Zugzwang
-    #[inline]
     pub fn has_major_pieces(&self) -> bool {
         let side_idx = self.active_player as usize;
 
@@ -252,7 +251,6 @@ impl ChessBoard {
     }
 
     // Return Opponent 
-    #[inline]
     pub fn opponent_player(&self) -> Side {
         match self.active_player {
             Side::WHITE => {
@@ -268,7 +266,6 @@ impl ChessBoard {
     }
 
     // Return Index
-    #[inline]
     pub fn player_index(&self, player_side: Side) -> usize {
         match player_side {
             Side::WHITE => {
@@ -284,37 +281,31 @@ impl ChessBoard {
     }
 
     // Return Castle Rights
-    #[inline]
     pub fn castle_rights(&self) -> u8 {   
         self.castling_rights
     }
 
     // Return En Passant
-    #[inline]
     pub fn en_passant(&self) -> u8 {   
         self.en_passant
     }
 
     // Return En Passant as a board
-    #[inline]
     pub fn en_passant_board(&self) -> u64 {   
          1u64 <<  self.en_passant
     }
 
     // Return Zobrist Hash
-    #[inline]
     pub fn zobrist_hash(&self) -> u64 {   
         self.zobrist_hash
     }
 
     // Return Active Player
-    #[inline]
     pub fn active_player(&self) -> Side {   
         self.active_player
     }
 
     // Return Mailbox Piece
-    #[inline]
     pub fn mailbox_piece(&self, target: u8) -> BoardPiece {   
         self.mailbox[target as usize]
     }
@@ -488,7 +479,6 @@ impl ChessBoard {
     }
 
     // helper method for move piece
-    #[inline(always)]
     fn _move_piece(&mut self, move_command: ForwardMove) {
         let start_sq = move_command.start_sq as usize;
         let end_sq = move_command.end_sq as usize;
@@ -520,7 +510,6 @@ impl ChessBoard {
     }
 
     // helper method for remove piece
-    #[inline(always)]
     fn _remove_piece(&mut self, remove_sq: usize) {
         let remove_piece = self.mailbox[remove_sq];
         debug_assert!(remove_piece != BoardPiece::NONE);
@@ -547,7 +536,6 @@ impl ChessBoard {
         self.occupied ^= sq_bb;
     }
 
-    #[inline(always)]
     fn _place_piece(&mut self, place_sq: usize, piece_type: BoardPiece) {
         debug_assert!(piece_type != BoardPiece::NONE);
 
@@ -574,14 +562,12 @@ impl ChessBoard {
     }
 
     // Used Prior / After Execute Move/ Undo
-    #[inline(always)]
     fn zobrist_xor(&mut self) {
         self.zobrist_hash ^= ZOBRIST.side_to_move[active_player_zobrist(self.active_player)]
                            ^ ZOBRIST.en_passant[en_passant_zobrist(self.en_passant)]
                            ^ ZOBRIST.castling[self.castling_rights as usize];
     }
 
-    #[inline(always)]
     fn get_normalized_king_state(king_sq: u8, is_black: bool) -> (u8, bool) {
         // 1. If it's a black king, swap it to a white "side to move" king via vertical flip
         let k_sq = if is_black { king_sq ^ 56 } else { king_sq };
@@ -593,7 +579,6 @@ impl ChessBoard {
         (KING_BUCKET_MAP[lookup_sq as usize], is_mirrored)
     }
 
-    #[inline(always)]
     pub fn does_move_cross_king_bucket(&self, forward_move: ForwardMove) -> bool {
         let move_piece = self.mailbox_piece(forward_move.start_sq);
         let is_wking = move_piece == BoardPiece::WKING;
@@ -845,7 +830,6 @@ impl ChessBoard {
         self.zobrist_xor();
     }
 
-    #[inline(always)]
     pub fn null_move_accumulator(&mut self, accumulators: &mut AccumulatorHistory) {
         let curr_ply = self.ply;
         let prev_ply = curr_ply - 1; 
@@ -861,7 +845,6 @@ impl ChessBoard {
     /// Evaluates the 512 -> 16 -> 1 L1-resident tactical capture volatility gate.
     /// `input` is the perspective-concatenated ClippedReLU accumulator [0..=128] (scale 128).
     /// Returns the raw logit scaled by 8192 (`> 0` means P(noisy) > 0.50).
-    #[inline]
     pub fn forward_logit(&self, buffer: &mut NnueInferenceBuffer) -> i32 {
         let l2_inputs = &buffer.l2_inputs;
         let l1_weights = &self.l1_classifier.l1_weights;
@@ -1167,7 +1150,6 @@ impl ChessBoard {
         exec_captured
     }
 
-    #[inline]
     pub fn unmake_move(&mut self) {
         // Safe development check: verifies we never unroll past the root.
         // It disappears completely in --release mode, leaving zero runtime overhead.
@@ -1176,26 +1158,22 @@ impl ChessBoard {
         self.ply -= 1;
     }
 
-    #[inline(always)]
     pub fn has_non_pawn_material_for_active_side(&self) -> bool {
         let side = self.active_player as usize;
         (self.knights[side] | self.bishops[side] | self.rooks[side] | self.queens[side]) != 0
     }
 
-    #[inline(always)]
     pub fn total_piece_count(&self) -> u8 {
         let all_pieces_mask = self.all_pieces[0] | self.all_pieces[1];
         all_pieces_mask.count_ones() as u8
     }
 
-    #[inline]
     pub fn increment_ply(&mut self) {
         self.ply += 1;
     }
 
     /// Pulls the least valuable piece out of the attacker pool for `stm` (0 = White, 1 = Black).
     /// Lightweight version for move ordering: skips pin masks and king check-legality simulations.
-    #[inline]
     pub fn get_least_valuable_attacker(&self, attackers_pool: u64, stm: usize) -> (u8, BoardPiece) {
         let pool = attackers_pool & self.all_pieces[stm];
         if pool == 0 {
@@ -1337,14 +1315,9 @@ impl ChessBoard {
         capture_gain[0]
     }
 
-    #[inline]
     pub fn see_move(&self, forward_move: ForwardMove) -> i16 {
         let attacker_piece = self.mailbox[forward_move.start_sq as usize];
-        let victim_piece = if forward_move.move_type == MoveFlag::ENPASSANT {
-            BoardPiece::WPAWN
-        } else {
-            self.mailbox[forward_move.end_sq as usize]
-        };
+        let victim_piece = self.mailbox[forward_move.capture_sq as usize];
 
         self.see(
             forward_move.start_sq,
@@ -1355,7 +1328,6 @@ impl ChessBoard {
     }
 
     /// Pure material evaluation from the side-to-move's perspective (100/300/300/500/900).
-    #[inline]
     pub fn material_eval(&self) -> i16 {
         let stm_idx = self.player_index(self.active_player);
         let opp_idx = 1 - stm_idx;

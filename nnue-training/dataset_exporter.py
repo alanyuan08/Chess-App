@@ -384,7 +384,7 @@ def run_parquet_cleaning_pass(
                 if volatility_target < 0:
                     continue
 
-                QUIET_KEEP_RATE = 0.3
+                QUIET_KEEP_RATE = 0.31
                 if volatility_target < 0.5 and random.random() >= QUIET_KEEP_RATE:
                     continue
 
