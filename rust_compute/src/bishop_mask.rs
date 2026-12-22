@@ -222,7 +222,7 @@ pub fn bishop_moves(
     chess_board: &mut ChessBoard,
     player_index: usize,
     opp_index: usize,
-    moves: &mut ArrayVec<ForwardMove, 256>,
+    moves: &mut ArrayVec<ForwardMove, 128>,
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
     see_threshold: i16,

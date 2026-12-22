@@ -356,7 +356,9 @@ impl SearchWorker {
             self.capture_volatility()
         };
 
-        println!("Capture Volatility {}", root_volatility_logit);
+        if self.thread_id == 0 {
+            println!("Capture Volatility {}", root_volatility_logit);
+        }
 
         let mut best_move_overall: ForwardMove = ForwardMove::NULL_MOVE;
         let mut prev_best_move: ForwardMove = ForwardMove::NULL_MOVE;
@@ -650,6 +652,25 @@ impl SearchWorker {
         self.chess_board.forward_logit(&mut self.thread_buffer)
     }
 
+    // Lazy Pick - Avoids expensive loops
+    fn pick_next_move(moves: &mut ArrayVec<ForwardMove, 128>, current_idx: usize) {
+        let slice = moves.as_mut_slice();
+        let mut best_idx = current_idx;
+        let mut best_score = slice[current_idx].pv_score;
+
+        for i in (current_idx + 1)..slice.len() {
+            let score = slice[i].pv_score;
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+
+        if best_idx != current_idx {
+            slice.swap(current_idx, best_idx);
+        }
+    }
+
     // Process Negamax
     // Transposition Table Summary
     // Exact -> Preivous Function call found a value between Alpha and Beta
@@ -906,7 +927,7 @@ impl SearchWorker {
             &EMPTY_CONT_HISTORY
         };
 
-        let mut gen_moves = ArrayVec::<ForwardMove, 256>::new();
+        let mut gen_moves = ArrayVec::<ForwardMove, 128>::new();
         self.chess_board.generate_moves(
             &mut gen_moves,
             pv_move_hint,
@@ -951,7 +972,10 @@ impl SearchWorker {
         let mut failed_captures = [(0usize, 0usize, 0usize); 32];
         let mut failed_capture_count = 0;
 
-        for forward_move in &gen_moves {
+        for i in 0..gen_moves.len() {
+            Self::pick_next_move(&mut gen_moves, i);
+            let forward_move = gen_moves[i];
+
             let is_capture = matches!(forward_move.move_type, MoveFlag::CAPTURE | MoveFlag::ENPASSANT);
             let is_promotion = matches!(
                 forward_move.move_type,
@@ -961,30 +985,36 @@ impl SearchWorker {
                     | MoveFlag::PROMOTIONKNIGHT
             );
             let is_quiet = forward_move.is_quiet();
-            let is_killer = *forward_move == self.killer_move_table[ply_idx][0]
-                || *forward_move == self.killer_move_table[ply_idx][1];
+            let is_killer = forward_move == self.killer_move_table[ply_idx][0]
+                || forward_move == self.killer_move_table[ply_idx][1];
 
             let lmr_move_threshold = 1 + (is_pv as i8);
 
-            // Lazy `gives_check`: aligned strictly with Frontier Extension (ply < 12),
-            // pre-pruning protection, and LMR eligibility (depth >= 2, move > threshold)
+            // 1. Pre-Move Pruning Gates: only call `gives_check` if the move is actually eligible to be pruned
             let will_pre_prune = legal_moves_played > 0
                 && is_quiet
                 && !is_killer
                 && (can_static_fp || (can_lmp && legal_moves_played > lmp_limit));
-            let need_check = (depth == 1 && ply < 12)
-                || will_pre_prune
-                || (depth >= 2 && legal_moves_played > lmr_move_threshold && !king_in_check && is_quiet);
 
-            let gives_check = if need_check {
-                self.chess_board.gives_check(*forward_move)
-            } else {
-                false
-            };
+            let mut pre_checked = false;
+            let mut gives_check = false;
 
-            // 2. Pre-Move Pruning Gates (skip `make_move` / `unmake_move` completely)
-            if will_pre_prune && !gives_check {
-                continue;
+            if will_pre_prune {
+                gives_check = self.chess_board.gives_check(forward_move);
+                if !gives_check {
+                    continue;
+                }
+                pre_checked = true;
+            }
+
+            // 2. Lazy `gives_check` for Frontier Extension (ply < 12) & LMR (only runs on moves that survived pruning)
+            if !pre_checked {
+                let need_check = (depth == 1 && ply < 12)
+                    || (depth >= 2 && legal_moves_played > lmr_move_threshold && !king_in_check && is_quiet);
+
+                if need_check {
+                    gives_check = self.chess_board.gives_check(forward_move);
+                }
             }
 
             let mover = self.chess_board.mailbox_piece(forward_move.start_sq);
@@ -1003,7 +1033,7 @@ impl SearchWorker {
             // 1-ply (Countermove) and 2-ply (Follow-up) Continuation History
             self.move_stack[ply_idx] = (mover, forward_move.end_sq as usize);
 
-            self.process_forward_move(*forward_move);
+            self.process_forward_move(forward_move);
 
             // Pseudo-legal move exposes own king to check: undo and skip
             if self.chess_board.is_previous_player_king_in_check() {
@@ -1040,7 +1070,7 @@ impl SearchWorker {
                 // Allow LMR on quiet moves AND losing captures (SEE < 0) starting at depth >= 2
                 let is_losing_capture = is_capture
                     && !is_promotion
-                    && self.chess_board.see_move(*forward_move) < 0;
+                    && self.chess_board.see_move(forward_move) < 0;
 
                 let lmr_eligibility = !extend_frontier
                     && depth >= 2
@@ -1127,16 +1157,16 @@ impl SearchWorker {
             // 5. Alpha-Beta Score & Cutoff Tracking
             if score > best_score {
                 best_score = score;
-                best_move = *forward_move;
+                best_move = forward_move;
 
                 if score > alpha {
                     alpha = score;
                     if alpha >= beta {
                         if is_quiet {
                             // Update killer table on quiet beta-cutoffs
-                            if *forward_move != self.killer_move_table[ply_idx][0] {
+                            if forward_move != self.killer_move_table[ply_idx][0] {
                                 self.killer_move_table[ply_idx][1] = self.killer_move_table[ply_idx][0];
-                                self.killer_move_table[ply_idx][0] = *forward_move;
+                                self.killer_move_table[ply_idx][0] = forward_move;
                             }
 
                             let failed_quiet_slice = &failed_quiets[..failed_quiet_count];
@@ -1145,7 +1175,7 @@ impl SearchWorker {
                             self.update_butterfly_history(
                                 stm,
                                 depth as i32,
-                                *forward_move,
+                                forward_move,
                                 failed_quiet_slice,
                             );
 
@@ -1154,7 +1184,7 @@ impl SearchWorker {
                                 ply_idx,
                                 depth as i32,
                                 mover,
-                                *forward_move,
+                                forward_move,
                                 failed_quiet_slice,
                             );
                         }
@@ -1174,7 +1204,7 @@ impl SearchWorker {
 
             // Track failed moves for history malus on subsequent beta-cutoffs
             if is_quiet && failed_quiet_count < failed_quiets.len() {
-                failed_quiets[failed_quiet_count] = (*forward_move, mover);
+                failed_quiets[failed_quiet_count] = (forward_move, mover);
                 failed_quiet_count += 1;
             } else if is_capture && failed_capture_count < failed_captures.len() {
                 failed_captures[failed_capture_count] = cap_tuple;
@@ -1354,7 +1384,7 @@ impl SearchWorker {
         }
 
         // Generate tactical moves (or all evasions if in check) onto the stack
-        let mut gen_moves = ArrayVec::<ForwardMove, 256>::new();
+        let mut gen_moves = ArrayVec::<ForwardMove, 128>::new();
         let mut legal_moves_played = 0;
 
         let only_tactical = !king_in_check && !search_quiet_checks;
@@ -1374,14 +1404,17 @@ impl SearchWorker {
         );
 
         // 5. Quiescence Search (SEE + Delta Pruning)
-        for forward_move in &gen_moves {
+        for i in 0..gen_moves.len() {
+            Self::pick_next_move(&mut gen_moves, i);
+            let forward_move = gen_moves[i];
+
             let is_quiet = forward_move.is_quiet();
-            if search_quiet_checks && is_quiet && !self.chess_board.gives_check(*forward_move) {
+            if search_quiet_checks && is_quiet && !self.chess_board.gives_check(forward_move) {
                 continue;
             }
             
             // --- STATE COMMITMENT & LEGALITY FILTER ---
-            self.process_forward_move(*forward_move);
+            self.process_forward_move(forward_move);
             if self.chess_board.is_previous_player_king_in_check() {
                 self.process_backward_move();
                 continue;
@@ -1404,7 +1437,7 @@ impl SearchWorker {
             let score = -search_result.score;
             if score > best_score {
                 best_score = score;
-                best_move = *forward_move;
+                best_move = forward_move;
 
                 if score > alpha {
                     alpha = score;

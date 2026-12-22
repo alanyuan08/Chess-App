@@ -377,7 +377,7 @@ impl ChessBoard {
     #[allow(clippy::too_many_arguments)]
     pub fn generate_moves(
         &mut self,
-        gen_moves: &mut ArrayVec<ForwardMove, 256>,
+        gen_moves: &mut ArrayVec<ForwardMove, 128>,
         pv_move_hint: ForwardMove,
         tt_move: ForwardMove,
         ply_idx: i16,
@@ -392,7 +392,6 @@ impl ChessBoard {
     ) {
         let player_index = self.player_index(self.active_player);
         let opp_index = self.player_index(self.opponent_player());
-        let _opponent_attack_targets = self.compute_attack_targets(self.opponent_player());
 
         // Compute SEE threshold once from NNUE q-search volatility:
         // High volatility (-120): rescues tactical sacrifices that start a hidden q-search sequence
@@ -400,7 +399,7 @@ impl ChessBoard {
         let see_threshold: i16 = ((is_super_quiet as i16) * 50) - ((is_high_volatility as i16) * 120);
 
         // Generate Moves
-        king_moves(self, player_index, opp_index, _opponent_attack_targets, gen_moves, only_tactical, capture_history);
+        king_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
         knight_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
         rook_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
         bishop_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
@@ -474,8 +473,6 @@ impl ChessBoard {
 
             m.pv_score = (m.pv_score * remains_unchanged) + added_score + hist_score;
         }
-
-        gen_moves.sort_unstable_by_key(|cmd| -cmd.pv_score);
     }
 
     // helper method for move piece
@@ -1351,6 +1348,7 @@ impl ChessBoard {
         score
     }
 
+    // Does not Check Castling / Promotions
     pub fn gives_check(&self, m: ForwardMove) -> bool {
         let stm = self.player_index(self.active_player);
         let opp = stm ^ 1;
@@ -1358,26 +1356,16 @@ impl ChessBoard {
 
         let from_bb = 1u64 << m.start_sq;
         let to_bb = 1u64 << m.end_sq;
+        let vtype = self.mailbox_piece(m.start_sq).to_victim_type();
 
-        let moving_piece = match m.move_type {
-            MoveFlag::PROMOTIONQUEEN => BoardPiece::WQUEEN,
-            MoveFlag::PROMOTIONROOK => BoardPiece::WROOK,
-            MoveFlag::PROMOTIONBISHOP => BoardPiece::WBISHOP,
-            MoveFlag::PROMOTIONKNIGHT => BoardPiece::WKNIGHT,
-            _ => self.mailbox_piece(m.start_sq),
-        };
-
-        // 1. Update occupancy (including en-passant capture and castling rook)
+        // 1. Update occupancy (including en-passant capture)
         let mut occ = (self.occupied ^ from_bb) | to_bb;
-        match m.move_type {
-            MoveFlag::ENPASSANT => occ ^= 1u64 << m.capture_sq,
-            MoveFlag::KINGSIDECASTLE => occ ^= (1u64 << (m.start_sq + 3)) | (1u64 << (m.start_sq + 1)),
-            MoveFlag::QUEENSIDECASTLE => occ ^= (1u64 << (m.start_sq - 4)) | (1u64 << (m.start_sq - 1)),
-            _ => {}
+        if m.move_type == MoveFlag::ENPASSANT {
+            occ ^= 1u64 << m.capture_sq;
         }
 
         // 2. Non-slider direct checks (Pawns & Knights only)
-        let non_slider_check = match moving_piece.to_victim_type() {
+        let non_slider_check = match vtype {
             0 => {
                 let attacks = if stm == 0 {
                     ((to_bb << 7) & NOT_H_FILE) | ((to_bb << 9) & NOT_A_FILE)
@@ -1390,9 +1378,16 @@ impl ChessBoard {
             _ => false,
         };
 
-        // 3. All slider checks (direct, discovered, promotions, AND castling rook checks!)
-        let our_rooks_queens = self.rooks[stm] | self.queens[stm];
-        let our_bishops_queens = self.bishops[stm] | self.queens[stm];
+        // 3. All slider checks (direct and discovered)
+        let mut our_rooks_queens = self.rooks[stm] | self.queens[stm];
+        let mut our_bishops_queens = self.bishops[stm] | self.queens[stm];
+
+        if vtype == 3 || vtype == 4 {
+            our_rooks_queens ^= from_bb | to_bb;
+        }
+        if vtype == 2 || vtype == 4 {
+            our_bishops_queens ^= from_bb | to_bb;
+        }
 
         non_slider_check
             || (rook_attack_paths(opp_king_sq, occ) & our_rooks_queens) != 0
