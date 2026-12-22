@@ -23,7 +23,7 @@ SCALE_MAX = 1.0                # Bounded Clipped ReLU limit
 
 # --- Step-Based Architecture Configuration ---
 # Auto-calculate exact step parameters from compiled files
-BATCH_SIZE = 2048
+BATCH_SIZE = 8192
 TOTAL_EPOCHS = 4
 
 # Mixed Data Sets
