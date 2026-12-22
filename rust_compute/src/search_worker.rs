@@ -658,11 +658,10 @@ impl SearchWorker {
         let mut best_idx = current_idx;
         let mut best_score = slice[current_idx].pv_score;
 
-        for i in (current_idx + 1)..slice.len() {
-            let score = slice[i].pv_score;
-            if score > best_score {
-                best_score = score;
-                best_idx = i;
+        for (offset, m) in slice[current_idx + 1..].iter().enumerate() {
+            if m.pv_score > best_score {
+                best_score = m.pv_score;
+                best_idx = current_idx + 1 + offset;
             }
         }
 
