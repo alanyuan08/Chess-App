@@ -5,16 +5,16 @@ use crate::chess_board::*;
 use arrayvec::ArrayVec;
 
 pub fn queen_moves(
-    chess_board: &mut ChessBoard,
+    chess_board: &ChessBoard,
     player_index: usize,
     opp_index: usize,
     moves: &mut ArrayVec<ForwardMove, 128>,
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
-    see_threshold: i16,
 ) {
     let mut queen_bitboard = chess_board.queens[player_index];
     let attacker_idx = (player_index * 6) + (BoardPiece::WQUEEN as usize);
+    let attacker_val: i16 = 900;
 
     while queen_bitboard != 0 {
         let queen = queen_bitboard.trailing_zeros() as u8;
@@ -44,18 +44,12 @@ pub fn queen_moves(
 
             let victim_piece = chess_board.mailbox_piece(target);
             let victim_val = piece_value(victim_piece);
-            let attacker_val: i16 = 900;
             let mvv_lva = (victim_val * 10) - attacker_val;
 
             let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
 
-            // Evaluate the exchange sequence starting with the queen
-            let see_score = chess_board.see(queen, target, attacker_val, victim_val);
-            let effective_see = see_score + (cap_hist / 32);
-
-            // Free pieces, QxQ, and history-rescued queen sacrifices get +10_000; losing captures get -10_000
-            let tier_sign = ((effective_see >= see_threshold) as i16) * 2 - 1;
-            let pv_score = (tier_sign * 10_000) + mvv_lva + (cap_hist / 4);
+            // Pure MVV-LVA + capture_history ordering without SEE overhead
+            let pv_score = 10_000 + mvv_lva + (cap_hist / 4);
 
             moves.push(ForwardMove {
                 start_sq: queen,

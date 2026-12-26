@@ -33,7 +33,6 @@ pub struct ChessBoard {
     zobrist_hash: u64,
     ply: usize,
     nnue_network: &'static NnueNetwork,
-    l1_classifier: &'static L1Classifier
 }
 
 pub const WHITE_KINGSIDE: u8 = 0b0001; // 1
@@ -46,7 +45,6 @@ impl ChessBoard {
     // [0] - White / [1] - Black
     pub fn new(
         nnue_network: &'static NnueNetwork,
-        l1_classifier: &'static L1Classifier
     ) -> Self {
         Self {
             pawns: [0, 0],
@@ -68,7 +66,6 @@ impl ChessBoard {
 
             ply: 0,
             nnue_network,
-            l1_classifier
         }
     }
 
@@ -387,23 +384,16 @@ impl ChessBoard {
         cont_1ply: &[[i16; 64]; 13],
         cont_2ply: &[[i16; 64]; 13],
         only_tactical: bool,
-        is_super_quiet: bool,
-        is_high_volatility: bool,
     ) {
         let player_index = self.player_index(self.active_player);
         let opp_index = self.player_index(self.opponent_player());
 
-        // Compute SEE threshold once from NNUE q-search volatility:
-        // High volatility (-120): rescues tactical sacrifices that start a hidden q-search sequence
-        // Super quiet (+50): pushes marginal captures below Killers (500/400) & top quiet history
-        let see_threshold: i16 = ((is_super_quiet as i16) * 50) - ((is_high_volatility as i16) * 120);
-
         // Generate Moves
         king_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
-        knight_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
-        rook_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
-        bishop_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
-        queen_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history, see_threshold);
+        knight_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
+        rook_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
+        bishop_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history,);
+        queen_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
 
         match self.active_player {
             Side::WHITE => {
@@ -486,7 +476,7 @@ impl ChessBoard {
         self.zobrist_hash ^= ZOBRIST.pieces[piece_type][start_sq]
                            ^ ZOBRIST.pieces[piece_type][end_sq];
 
-        let player_index = self.player_index(piece_player(move_piece));
+        let player_index = piece_player(move_piece);
         let from_to_bb = (1u64 << start_sq) | (1u64 << end_sq);
 
         match move_piece {
@@ -515,7 +505,7 @@ impl ChessBoard {
         let remove_piece_type = piece_type_zobrist(remove_piece);
         self.zobrist_hash ^= ZOBRIST.pieces[remove_piece_type][remove_sq];
 
-        let player_index = self.player_index(piece_player(remove_piece));
+        let player_index = piece_player(remove_piece);
         let sq_bb = 1u64 << remove_sq;
 
         match remove_piece {
@@ -540,7 +530,7 @@ impl ChessBoard {
         let add_piece_type = piece_type_zobrist(piece_type);
         self.zobrist_hash ^= ZOBRIST.pieces[add_piece_type][place_sq];
 
-        let player_index = self.player_index(piece_player(piece_type));
+        let player_index = piece_player(piece_type);
         let sq_bb = 1u64 << place_sq;
 
         match piece_type {
@@ -839,40 +829,6 @@ impl ChessBoard {
         curr_frame.black.copy_from_slice(&prev_frame.black);
     }
 
-    /// Evaluates the 512 -> 16 -> 1 L1-resident tactical capture volatility gate.
-    /// `input` is the perspective-concatenated ClippedReLU accumulator [0..=128] (scale 128).
-    /// Returns the raw logit scaled by 8192 (`> 0` means P(noisy) > 0.50).
-    pub fn forward_logit(&self, buffer: &mut NnueInferenceBuffer) -> i32 {
-        let l2_inputs = &buffer.l2_inputs;
-        let l1_weights = &self.l1_classifier.l1_weights;
-        let l1_biases = &self.l1_classifier.l1_biases;
-        
-        let hidden = &mut buffer.l1_classifier_inputs;
-
-        // Hidden Layer 1: 512 -> 16 (scale 128 * scale 32 = scale 8192 -> >> 6 -> scale 128)
-        for neuron in 0..16 {
-            let weights = &l1_weights[neuron];
-            let mut sum = l1_biases[neuron];
-
-            for i in 0..512 {
-                sum += (l2_inputs[i] as i32) * (weights[i] as i32);
-            }
-
-            // ClippedReLU [0.0, 1.0] quantized to [0, 127]
-            hidden[neuron] = (sum >> 6).clamp(0, 127) as i8;
-        }
-
-        // Output Layer: 16 -> 1 (scale 128 * scale 32 = scale 8192)
-        let output_weights = &self.l1_classifier.output_weights;
-        let mut logit = self.l1_classifier.output_bias;
-
-        for i in 0..16 {
-            logit += (hidden[i] as i32) * (output_weights[i] as i32);
-        }
-
-        logit
-    }
-
     // Create from Scratch
     pub fn create_accumulator_from_scratch(&mut self, accumulators: &mut AccumulatorHistory) {
         // 1. Retrieve raw bitboard king squares for coordinate mapping references
@@ -881,8 +837,8 @@ impl ChessBoard {
         
         // Grab current accumulator frame using explicit slice indexing
         let current_frame = &mut accumulators.moves[self.ply];
-        let target_white: &mut [i16; 512] = &mut current_frame.white;
-        let target_black: &mut [i16; 512] = &mut current_frame.black;
+        let target_white: &mut [i16; 256] = &mut current_frame.white;
+        let target_black: &mut [i16; 256] = &mut current_frame.black;
 
         // Reset accumulation tracks to a perfectly clean, quiet baseline
         target_white.fill(0);
@@ -982,7 +938,18 @@ impl ChessBoard {
         }
     }
 
-    pub fn evaluate(&mut self, accumulators: &AccumulatorHistory, buffer: &mut NnueInferenceBuffer) -> i16 {
+    pub fn evaluate(
+        &mut self, 
+        accumulators: &mut AccumulatorHistory, 
+        buffer: &mut NnueInferenceBuffer,
+        is_dirty: &mut bool
+    ) -> i16 {
+        // --- LAZY REFRESH: Only rebuild from scratch if an ancestor crossed a king bucket ---
+        if *is_dirty {
+            self.create_accumulator_from_scratch(accumulators);
+            *is_dirty = false;
+        }
+
         // --- PERSPECTIVE ROUTING ---
         let (active_acc, opp_acc) = match self.active_player {
             Side::WHITE => (&accumulators.moves[self.ply].white, &accumulators.moves[self.ply].black),
@@ -1061,23 +1028,23 @@ impl ChessBoard {
         let b_king_sq = self.kings[Side::BLACK as usize].trailing_zeros() as u8;
         let moving_side = piece_player(move_piece);
 
-        // 2. Resolve target piece (handles promotions)
+        // 1. Resolve target piece (handles promotions)
         let added_piece = match mv.move_type {
-            MoveFlag::PROMOTIONQUEEN  => if moving_side == Side::WHITE { BoardPiece::WQUEEN }  else { BoardPiece::BQUEEN },
-            MoveFlag::PROMOTIONROOK   => if moving_side == Side::WHITE { BoardPiece::WROOK }   else { BoardPiece::BROOK },
-            MoveFlag::PROMOTIONBISHOP => if moving_side == Side::WHITE { BoardPiece::WBISHOP } else { BoardPiece::BBISHOP },
-            MoveFlag::PROMOTIONKNIGHT => if moving_side == Side::WHITE { BoardPiece::WKNIGHT } else { BoardPiece::BKNIGHT },
+            MoveFlag::PROMOTIONQUEEN  => [BoardPiece::WQUEEN,  BoardPiece::BQUEEN][moving_side],
+            MoveFlag::PROMOTIONROOK   => [BoardPiece::WROOK,   BoardPiece::BROOK][moving_side],
+            MoveFlag::PROMOTIONBISHOP => [BoardPiece::WBISHOP, BoardPiece::BBISHOP][moving_side],
+            MoveFlag::PROMOTIONKNIGHT => [BoardPiece::WKNIGHT, BoardPiece::BKNIGHT][moving_side],
             _ => move_piece,
         };
 
-        // 3. Capture pre-move target piece before execute_move mutates the mailbox
+        // 2. Capture pre-move target piece before execute_move mutates the mailbox
         let captured_sq = mv.capture_sq;
         let captured_piece = self.mailbox[captured_sq as usize];
 
-        // 4. Execute move so self.castle_rights() is updated by the board's single source of truth
+        // 3. Execute move so self.castle_rights() is updated by the board's single source of truth
         let exec_captured = self.execute_move(mv);
 
-        // 5. Fused Copy + Moving Piece Delta (saves 1 full 1KB memory pass per node)
+        // 4. Split accumulator history into read-only parent and mutable child frame
         let (left, right) = accumulators.moves.split_at_mut(curr_ply);
         let prev_acc = &left[prev_ply];
         let curr_acc = &mut right[0];
@@ -1089,26 +1056,68 @@ impl ChessBoard {
 
         let weights = &self.nnue_network.l1_weights;
 
-        let w_rem = &weights[get_feature_index(w_king_sq, move_piece, mv.start_sq, false)];
-        let w_add = &weights[get_feature_index(w_king_sq, added_piece, mv.end_sq, false)];
-        for i in 0..256 {
-            curr_white[i] = prev_white[i].wrapping_add(w_add[i]).wrapping_sub(w_rem[i]);
+        // 5. Fused Copy + Moving Piece + Capture Delta (Single Pass per Perspective)
+        // Note: In HalfKA, a perspective excludes its own King piece feature.
+        if move_piece == BoardPiece::WKING {
+            curr_white.copy_from_slice(prev_white);
+        } else {
+            let w_rem = &weights[get_feature_index(w_king_sq, move_piece, mv.start_sq, false)];
+            let w_add = &weights[get_feature_index(w_king_sq, added_piece, mv.end_sq, false)];
+
+            if captured_piece != BoardPiece::NONE {
+                let w_cap = &weights[get_feature_index(w_king_sq, captured_piece, captured_sq, false)];
+                for i in 0..256 {
+                    curr_white[i] = prev_white[i]
+                        .wrapping_add(w_add[i])
+                        .wrapping_sub(w_rem[i])
+                        .wrapping_sub(w_cap[i]);
+                }
+            } else {
+                for i in 0..256 {
+                    curr_white[i] = prev_white[i].wrapping_add(w_add[i]).wrapping_sub(w_rem[i]);
+                }
+            }
         }
 
-        let b_rem = &weights[get_feature_index(b_king_sq, move_piece, mv.start_sq, true)];
-        let b_add = &weights[get_feature_index(b_king_sq, added_piece, mv.end_sq, true)];
-        for i in 0..256 {
-            curr_black[i] = prev_black[i].wrapping_add(b_add[i]).wrapping_sub(b_rem[i]);
+        if move_piece == BoardPiece::BKING {
+            curr_black.copy_from_slice(prev_black);
+        } else {
+            let b_rem = &weights[get_feature_index(b_king_sq, move_piece, mv.start_sq, true)];
+            let b_add = &weights[get_feature_index(b_king_sq, added_piece, mv.end_sq, true)];
+
+            if captured_piece != BoardPiece::NONE {
+                let b_cap = &weights[get_feature_index(b_king_sq, captured_piece, captured_sq, true)];
+                for i in 0..256 {
+                    curr_black[i] = prev_black[i]
+                        .wrapping_add(b_add[i])
+                        .wrapping_sub(b_rem[i])
+                        .wrapping_sub(b_cap[i]);
+                }
+            } else {
+                for i in 0..256 {
+                    curr_black[i] = prev_black[i].wrapping_add(b_add[i]).wrapping_sub(b_rem[i]);
+                }
+            }
         }
 
-        // 6. Subtract captured piece from both perspectives (fused NEON SIMD loop)
-        if captured_piece != BoardPiece::NONE {
-            let w_cap = &weights[get_feature_index(w_king_sq, captured_piece, captured_sq, false)];
-            let b_cap = &weights[get_feature_index(b_king_sq, captured_piece, captured_sq, true)];
+        // 6. Castling Rook Delta (in case castling stays within the same king bucket)
+        if mv.move_type == MoveFlag::KINGSIDECASTLE || mv.move_type == MoveFlag::QUEENSIDECASTLE {
+            let (rook_piece, rook_from, rook_to) = match (moving_side, mv.move_type) {
+                (0, MoveFlag::KINGSIDECASTLE)  => (BoardPiece::WROOK, mv.start_sq + 3, mv.start_sq + 1),
+                (0, MoveFlag::QUEENSIDECASTLE) => (BoardPiece::WROOK, mv.start_sq - 4, mv.start_sq - 1),
+                (1, MoveFlag::KINGSIDECASTLE)  => (BoardPiece::BROOK, mv.start_sq + 3, mv.start_sq + 1),
+                (1, MoveFlag::QUEENSIDECASTLE) => (BoardPiece::BROOK, mv.start_sq - 4, mv.start_sq - 1),
+                _ => unreachable!(),
+            };
+
+            let w_r_rem = &weights[get_feature_index(w_king_sq, rook_piece, rook_from, false)];
+            let w_r_add = &weights[get_feature_index(w_king_sq, rook_piece, rook_to, false)];
+            let b_r_rem = &weights[get_feature_index(b_king_sq, rook_piece, rook_from, true)];
+            let b_r_add = &weights[get_feature_index(b_king_sq, rook_piece, rook_to, true)];
 
             for i in 0..256 {
-                curr_white[i] = curr_white[i].wrapping_sub(w_cap[i]);
-                curr_black[i] = curr_black[i].wrapping_sub(b_cap[i]);
+                curr_white[i] = curr_white[i].wrapping_add(w_r_add[i]).wrapping_sub(w_r_rem[i]);
+                curr_black[i] = curr_black[i].wrapping_add(b_r_add[i]).wrapping_sub(b_r_rem[i]);
             }
         }
 
@@ -1160,11 +1169,6 @@ impl ChessBoard {
         (self.knights[side] | self.bishops[side] | self.rooks[side] | self.queens[side]) != 0
     }
 
-    pub fn total_piece_count(&self) -> u8 {
-        let all_pieces_mask = self.all_pieces[0] | self.all_pieces[1];
-        all_pieces_mask.count_ones() as u8
-    }
-
     pub fn increment_ply(&mut self) {
         self.ply += 1;
     }
@@ -1212,185 +1216,97 @@ impl ChessBoard {
 
     /// Aggregates non-sliding attackers targeting a square using your native function hooks.
     pub fn get_leaper_attacks_to(&self, target_sq: u8) -> u64 {
-        let mut leapers = 0u64;
         let target_bb = 1u64 << target_sq;
 
-        // 1. Knights & Kings (Standard Lookups)
-        leapers |= KNIGHT_ATTACKS[target_sq as usize] & (self.knights[0] | self.knights[1]);
+        // Knights & Kings
+        let mut leapers = KNIGHT_ATTACKS[target_sq as usize] & (self.knights[0] | self.knights[1]);
         leapers |= KING_ATTACKS[target_sq as usize] & (self.kings[0] | self.kings[1]);
 
-         // 2. Pawns (Branchless - STM Perspective)
-    
-        // --- White Pawns ---
-        // White Pawn attacks left
-        leapers |= (((self.pawns[0] & NOT_A_FILE) << 9) & target_bb) >> 9;
-        // White Pawn attacks right
-        leapers |= (((self.pawns[0] & NOT_H_FILE) << 7) & target_bb) >> 7;
+        // White Pawns attacking target_sq (located south-west/south-east of target)
+        let white_pawn_attackers = ((target_bb >> 9) & NOT_H_FILE) | ((target_bb >> 7) & NOT_A_FILE);
+        leapers |= white_pawn_attackers & self.pawns[0];
 
-        // --- Black Pawns ---
-        // Black Pawn attacks left
-        leapers |= (((self.pawns[1] & NOT_H_FILE) >> 7) & target_bb) << 7;
-        // Black Pawn attacks right
-        leapers |= (((self.pawns[1] & NOT_A_FILE) >> 9) & target_bb) << 9;
+        // Black Pawns attacking target_sq (located north-west/north-east of target)
+        let black_pawn_attackers = ((target_bb << 7) & NOT_H_FILE) | ((target_bb << 9) & NOT_A_FILE);
+        leapers |= black_pawn_attackers & self.pawns[1];
 
         leapers
     }
 
     /// Generates sliding attacks on the fly using your engine's ray paths.
     fn get_slider_attackers(&self, target_sq: u8, occupied: u64) -> u64 {
-        let mut attackers = 0u64;
-
-        // Bishop-like attacks (Bishops and Queens from both sides)
-        let bishop_rays = bishop_attack_paths(target_sq, occupied);
-        let diagonal_pieces = self.bishops[0] | self.bishops[1] | self.queens[0] | self.queens[1];
-        attackers |= bishop_rays & diagonal_pieces;
-
-        // Rook-like attacks (Rooks and Queens from both sides)
-        let rook_rays = rook_attack_paths(target_sq, occupied);
-        let orthogonal_pieces = self.rooks[0] | self.rooks[1] | self.queens[0] | self.queens[1];
-        attackers |= rook_rays & orthogonal_pieces;
-
-        attackers
+        let queens = self.queens[0] | self.queens[1];
+        (bishop_attack_paths(target_sq, occupied) & (self.bishops[0] | self.bishops[1] | queens))
+            | (rook_attack_paths(target_sq, occupied) & (self.rooks[0] | self.rooks[1] | queens))
     }
 
-    // Used for Move Ordering Heuristic (matches `chess_board.see(start_sq, target_sq, attacker_val, victim_val)`)
-    pub fn see(&self, start_sq: u8, target_sq: u8, attacker_val: i16, victim_val: i16) -> i16 {
-        let stm = self.player_index(self.active_player);
+    /// Stockfish-style threshold SEE for pure captures and en passant moves.
+    /// Aborts immediately as soon as the net exchange is guaranteed to be >= `threshold` or < `threshold`.
+    pub fn see_ge(&self, m: ForwardMove, threshold: i16) -> bool {
+        let victim_val = piece_value(self.mailbox_piece(m.capture_sq));
 
-        let mut capture_gain = [0i16; 32];
-        let mut depth = 0;
+        // 1. Immediate fail-low: even winning the victim for free doesn't reach threshold
+        let mut swap_value = victim_val - threshold;
+        if swap_value < 0 {
+            return false;
+        }
 
-        capture_gain[depth] = victim_val;
-        let mut current_piece_value = attacker_val;
+        // 2. Immediate fail-high: even losing our piece for free still meets threshold
+        swap_value = piece_value(self.mailbox_piece(m.start_sq)) - swap_value;
+        if swap_value <= 0 {
+            return true;
+        }
 
-        // 1. Initial State Sandbox
-        let from_bb = 1u64 << start_sq;
-        let target_bb = 1u64 << target_sq;
+        // 3. Initial State Sandbox (handles both standard captures and en passant identically)
+        let from_bb = 1u64 << m.start_sq;
+        let target_bb = 1u64 << m.end_sq;
+        let capture_bb = 1u64 << m.capture_sq;
 
-        let mut live_pieces = (self.all_pieces[0] | self.all_pieces[1]) & !from_bb & !target_bb;
+        let mut live_pieces = (self.all_pieces[0] | self.all_pieces[1]) & !from_bb & !capture_bb;
         let mut occupancy = live_pieces | target_bb;
 
-        // 2. Initial Attack Pool Construction (reusing existing helpers)
-        let mut attackers_pool = (self.get_leaper_attacks_to(target_sq)
-            | self.get_slider_attackers(target_sq, occupancy))
+        let kings_attacking = KING_ATTACKS[m.end_sq as usize] & (self.kings[0] | self.kings[1]);
+        let mut attackers_pool = (self.get_leaper_attacks_to(m.end_sq)
+            | kings_attacking
+            | self.get_slider_attackers(m.end_sq, occupancy))
             & live_pieces;
 
-        let mut loop_stm = 1 - stm;
+        let mut stm = self.active_player as usize;
+        let mut result: i16 = 1;
 
-        // 3. Recapture Simulation Loop
-        while attackers_pool != 0 {
-            let (attacker_sq, attacker_piece) = self.get_least_valuable_attacker(attackers_pool, loop_stm);
+        // 4. Early-Exit Recapture Simulation Loop (Zero-window Negamax around `threshold`)
+        loop {
+            stm ^= 1;
+            attackers_pool &= live_pieces;
+
+            let (attacker_sq, attacker_piece) = self.get_least_valuable_attacker(attackers_pool, stm);
             if attacker_piece == BoardPiece::NONE {
                 break;
             }
 
-            depth += 1;
-            capture_gain[depth] = current_piece_value - capture_gain[depth - 1];
-
-            // Stand-pat pruning: if losing the current piece still leaves us ahead, stop
-            if (-capture_gain[depth - 1]).max(capture_gain[depth]) < 0 {
+            // King-legality guard: King only captures if opponent has zero defenders left
+            if matches!(attacker_piece, BoardPiece::WKING | BoardPiece::BKING) {
+                if (attackers_pool & self.all_pieces[stm ^ 1]) == 0 {
+                    result ^= 1;
+                }
                 break;
             }
 
-            // Remove attacker from occupancy & live pieces, then uncover X-ray sliders via existing helper
+            result ^= 1;
+            swap_value = piece_value(attacker_piece) - swap_value;
+
+            // Zero-window stand-pat cutoff: current capturer can stop now and beat the bound
+            if swap_value < result {
+                break;
+            }
+
             let attacker_bb = 1u64 << attacker_sq;
-            live_pieces &= !attacker_bb;
+            live_pieces ^= attacker_bb;
             occupancy ^= attacker_bb;
 
-            attackers_pool = (attackers_pool | self.get_slider_attackers(target_sq, occupancy)) & live_pieces;
-
-            current_piece_value = piece_value(attacker_piece);
-            loop_stm = 1 - loop_stm;
+            attackers_pool |= self.get_slider_attackers(m.end_sq, occupancy);
         }
 
-        // 4. Negamax Backup
-        while depth > 1 {
-            depth -= 1;
-            capture_gain[depth - 1] = -((-capture_gain[depth - 1]).max(capture_gain[depth]));
-        }
-
-        capture_gain[0]
-    }
-
-    pub fn see_move(&self, forward_move: ForwardMove) -> i16 {
-        let attacker_piece = self.mailbox[forward_move.start_sq as usize];
-        let victim_piece = self.mailbox[forward_move.capture_sq as usize];
-
-        self.see(
-            forward_move.start_sq,
-            forward_move.end_sq,
-            piece_value(attacker_piece),
-            piece_value(victim_piece),
-        )
-    }
-
-    /// Pure material evaluation from the side-to-move's perspective (100/300/300/500/900).
-    pub fn material_eval(&self) -> i16 {
-        let stm_idx = self.player_index(self.active_player);
-        let opp_idx = 1 - stm_idx;
-
-        let mut score: i16 = 0;
-
-        let mut stm_occ = self.all_pieces[stm_idx] & !self.kings[stm_idx];
-        while stm_occ != 0 {
-            let sq = stm_occ.trailing_zeros() as usize;
-            score += piece_value(self.mailbox[sq]);
-            stm_occ &= stm_occ - 1;
-        }
-
-        let mut opp_occ = self.all_pieces[opp_idx] & !self.kings[opp_idx];
-        while opp_occ != 0 {
-            let sq = opp_occ.trailing_zeros() as usize;
-            score -= piece_value(self.mailbox[sq]);
-            opp_occ &= opp_occ - 1;
-        }
-
-        score
-    }
-
-    // Does not Check Castling / Promotions
-    pub fn gives_check(&self, m: ForwardMove) -> bool {
-        let stm = self.player_index(self.active_player);
-        let opp = stm ^ 1;
-        let opp_king_sq = self.kings[opp].trailing_zeros() as u8;
-
-        let from_bb = 1u64 << m.start_sq;
-        let to_bb = 1u64 << m.end_sq;
-        let vtype = self.mailbox_piece(m.start_sq).to_victim_type();
-
-        // 1. Update occupancy (including en-passant capture)
-        let mut occ = (self.occupied ^ from_bb) | to_bb;
-        if m.move_type == MoveFlag::ENPASSANT {
-            occ ^= 1u64 << m.capture_sq;
-        }
-
-        // 2. Non-slider direct checks (Pawns & Knights only)
-        let non_slider_check = match vtype {
-            0 => {
-                let attacks = if stm == 0 {
-                    ((to_bb << 7) & NOT_H_FILE) | ((to_bb << 9) & NOT_A_FILE)
-                } else {
-                    ((to_bb >> 9) & NOT_H_FILE) | ((to_bb >> 7) & NOT_A_FILE)
-                };
-                (attacks & self.kings[opp]) != 0
-            }
-            1 => (KNIGHT_ATTACKS[m.end_sq as usize] & self.kings[opp]) != 0,
-            _ => false,
-        };
-
-        // 3. All slider checks (direct and discovered)
-        let mut our_rooks_queens = self.rooks[stm] | self.queens[stm];
-        let mut our_bishops_queens = self.bishops[stm] | self.queens[stm];
-
-        if vtype == 3 || vtype == 4 {
-            our_rooks_queens ^= from_bb | to_bb;
-        }
-        if vtype == 2 || vtype == 4 {
-            our_bishops_queens ^= from_bb | to_bb;
-        }
-
-        non_slider_check
-            || (rook_attack_paths(opp_king_sq, occ) & our_rooks_queens) != 0
-            || (bishop_attack_paths(opp_king_sq, occ) & our_bishops_queens) != 0
+        result != 0
     }
 }

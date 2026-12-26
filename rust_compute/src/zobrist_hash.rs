@@ -12,6 +12,18 @@ const CASTLING: usize = 16;
 // 0-7 = Files A-H, 8 = No En Passant
 const EN_PASSANT_STATES: usize = 9;
 
+// Branchless mapping from square index (0..=63) or no-ep sentinel (64) -> index (0..=8)
+const EN_PASSANT_INDEX_LUT: [usize; 65] = {
+    let mut lut = [8; 65];
+    let mut sq = 0;
+    while sq < 64 {
+        lut[sq] = sq & 7;
+        sq += 1;
+    }
+    lut
+};
+
+
 #[cfg_attr(target_arch = "aarch64", repr(C, align(128)))]
 #[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
 pub struct ZobristKeys {
@@ -60,10 +72,5 @@ pub fn piece_type_zobrist(piece_type: BoardPiece) -> usize {
 
 // Convert En Passant Square to hash
 pub fn en_passant_zobrist(en_passant: u8) -> usize {
-    if en_passant == 64 {
-        return 8;
-    }
-
-    let square_index = en_passant.trailing_zeros() as usize;
-    square_index % 8
+    EN_PASSANT_INDEX_LUT[en_passant as usize]
 }

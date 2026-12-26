@@ -32,6 +32,14 @@ impl ForwardMove {
                 | MoveFlag::KINGSIDECASTLE
         )
     }
+
+    pub fn is_capture(&self) -> bool {
+        matches!(
+            self.move_type,
+            MoveFlag::ENPASSANT
+                | MoveFlag::CAPTURE
+        )
+    }
 }
 
 // Custom PartialEq to exclude pv_score from equality checks
@@ -47,7 +55,7 @@ impl PartialEq for ForwardMove {
 impl Eq for ForwardMove {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C)] // 6 Bytes
+#[repr(C)] // Exact 7 bytes (register-sized!)
 pub struct UndoMove {
     pub start_sq: u8,
     pub end_sq: u8,
@@ -55,8 +63,8 @@ pub struct UndoMove {
     pub capture_sq: u8,
     pub prev_castle_rights: u8,
     pub prev_en_passant: u8,
-    
-    pub move_type: MoveFlag, 
+
+    pub move_type: MoveFlag,
     pub captured_piece: BoardPiece,
 }
 
@@ -275,20 +283,21 @@ pub fn piece_value(piece_type: BoardPiece) -> i16 {
     }
 }
 
-pub fn piece_player(piece_type: BoardPiece) -> Side {
+// 0 = White / 1 = Black
+pub fn piece_player(piece_type: BoardPiece) -> usize {
     match piece_type {
         BoardPiece::WPAWN | BoardPiece::WBISHOP |
         BoardPiece::WKNIGHT | BoardPiece::WROOK |
         BoardPiece::WQUEEN | BoardPiece::WKING  => {
-            Side::WHITE
+            0
         },
         BoardPiece::BPAWN | BoardPiece::BBISHOP |
         BoardPiece::BKNIGHT | BoardPiece::BROOK |
         BoardPiece::BQUEEN | BoardPiece::BKING  => {
-            Side::BLACK
+            1
         },
         BoardPiece::NONE => {
-            Side::NONE
+            2
         },
     }
 }

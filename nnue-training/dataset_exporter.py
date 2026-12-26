@@ -242,7 +242,6 @@ def run_parquet_cleaning_pass(
     file_path: str,
     output_dir: str,
     samples_per_file: int,
-    cut: bool = False
 ) -> int:
     """
     Processes a single raw Parquet file in 65,536-row batches using vectorized
@@ -258,9 +257,6 @@ def run_parquet_cleaning_pass(
 
     NNUE_MODEL_PATH = os.path.abspath(
         os.path.join(SCRIPT_DIR, "..", "nnue-training", "nnue_weights.bin")
-    )
-    L1_CLASSIFER_PATH = os.path.abspath(
-        os.path.join(SCRIPT_DIR, "..", "nnue-training", "nnue_q_search_weights.bin")
     )
 
     for pyarrow_batch in parquet_file.iter_batches(
@@ -281,23 +277,18 @@ def run_parquet_cleaning_pass(
         if chunk_df.empty:
             continue
 
-        if not cut and "depth" in chunk_df.columns and "knodes" in chunk_df.columns:
-            depth_arr = chunk_df["depth"].fillna(0).astype(int).to_numpy()
-            knodes_arr = chunk_df["knodes"].fillna(0).astype(int).to_numpy()
+        depth_arr = chunk_df["depth"].fillna(0).astype(int).to_numpy()
+        knodes_arr = chunk_df["knodes"].fillna(0).astype(int).to_numpy()
 
-            valid_work_mask = np.array(
-                [not is_invalid_training_row(d, k) for d, k in zip(depth_arr, knodes_arr)],
-                dtype=bool,
-            )
-            chunk_df = chunk_df[valid_work_mask]
-            depth_arr = depth_arr[valid_work_mask]
-            knodes_arr = knodes_arr[valid_work_mask]
-            if chunk_df.empty:
-                continue
-        else:
-            n = len(chunk_df)
-            depth_arr = np.full(n, 26, dtype=int)
-            knodes_arr = np.full(n, 1000, dtype=int)
+        valid_work_mask = np.array(
+            [not is_invalid_training_row(d, k) for d, k in zip(depth_arr, knodes_arr)],
+            dtype=bool,
+        )
+        chunk_df = chunk_df[valid_work_mask]
+        depth_arr = depth_arr[valid_work_mask]
+        knodes_arr = knodes_arr[valid_work_mask]
+        if chunk_df.empty:
+            continue
 
         # 2. Vectorized Mate & Positional Centipawn Scoring
         has_mate = chunk_df["mate"].notna() & (chunk_df["mate"] != 0)
@@ -367,7 +358,7 @@ def run_parquet_cleaning_pass(
         # 4. Batched Rust 55-cp Q-Search Gate / Classifier Target Generator
         # Pass `raw_fens` (un-mirrored) so en passant and castling rights remain intact
         unsafe_flags = rust_compute.compute_volatility_batch_qsearch(
-            raw_fens, NNUE_MODEL_PATH, L1_CLASSIFER_PATH, cut
+            raw_fens, NNUE_MODEL_PATH
         )
 
         # 5. Perspective Feature Generation & Shard Batching
@@ -379,20 +370,9 @@ def run_parquet_cleaning_pass(
             candidate_depths,
             unsafe_flags,
         ):
-            if cut:
-                # Skip ambiguous 41..69 cp gray-zone positions (-1.0)
-                if volatility_target < 0:
-                    continue
-
-                QUIET_KEEP_RATE = 0.31
-                if volatility_target < 0.5 and random.random() >= QUIET_KEEP_RATE:
-                    continue
-
-                active_player_target = volatility_target
-            else:
-                # Hard filter for static NNUE training: reject >= 55 cp volatile positions
-                if volatility_target >= 0.5:
-                    continue
+            # Hard filter for static NNUE training: reject >= 55 cp volatile positions
+            if volatility_target >= 0.5:
+                continue
 
             active_indices, passive_indices = parse_fen_to_features(fen_str)
             active_orig, passive_orig = pad_indices(active_indices, passive_indices)

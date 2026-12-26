@@ -149,7 +149,7 @@ fn main() {
     let mut stdout = io::stdout();
 
     let mut threads: usize = 1;
-    let mut hash_mb: usize = 64;
+    let mut hash_mb: usize = 128;
     let mut move_overhead_ms: u64 = 30;
     let mut game: Option<Arc<ChessGame>> = None;
     let mut search_handle: Option<thread::JoinHandle<()>> = None;

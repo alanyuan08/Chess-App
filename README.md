@@ -86,36 +86,13 @@ This yields a total of **230,777,250 unique positions**.
 
 - **Schedule & Batching Dynamics:** 
   * **Total Duration:** 30 epochs.
-  * **Training Size:** 219,248,633
-  * **Validation Size:** 11,528,617
+  * **Training Size:** 118,019,089
+  * **Validation Size:** 6,211,585
   * **Batch Size:** 8,192 positions per step.
 - **Training Error:**
-  * **Average Centipawn Error for positons +/- 2.5 Pawn Units**: 25 Centipawns 
+  * **Average Centipawn Error for positons +/- 1.5 Pawn Units**: 30 Centipawns 
 
-## 5. Multi-Head NnuE Training
-
-This engine uses an innovative Multi-Head NNuE method that reuses the Accumulator Layer with a new hidden layer and output layer to detect if the position is quiet or side-to-move does not have a sequence of captures.
-
-- **L1 Hidden Layer 1:** Matrix transformation mapping $(256*2, 16)$ quantized to signed 8-bit weights (`i8`) and 32-bit biases (`i32`).
-
-- **Output Layer:** Combines $(16, 1)$ outputs down to a single evaluation scalar using 8-bit weights (`i8`) and 32-bit biases (`i32`).
-  - *Activation:* None
-
-- **Loss Function:** Binary Entropy Loss Function 
-
-- **Schedule & Batching Dynamics:** 
-  * **Total Duration:** 5 epochs.
-  * **Training Size:** 1,313,486,788
-  * **Validation Size:** 69,127,418
-  * **Batch Size:** 8,192 positions per step.
-
-- **NNuE Training:** Trained on [Lichess Fishnet Evals](https://huggingface.co/datasets/Lichess/fishnet-evals).
-
-- **Performance & Search Integration:**
-
-The volatility head achieves 72.69% validation accuracy and a 0.8445 PR-AUC. During search, raw quantized logits are thresholded at ± 1024 (corresponding to ± 1.0 in floating-point space, or ~73.1% and ~26.9% confidence probabilities) to classify positions into high-volatility, neutral, or verified-quiet regimes for adaptive pruning.
-
-## 6. Synchronized Optimization Schedules
+## 5. Synchronized Optimization Schedules
 
 The network is trained using a three-stage optimization and data-filtering strategy designed to maximize positional accuracy inside a compact `32 -> 32` architecture:
 
@@ -125,7 +102,7 @@ The network is trained using a three-stage optimization and data-filtering strat
   * **Warmup (Epochs 1–3):** Trains on all positions (`strength = 0.0`) so the model first learns fundamental material values and decisive advantages.
   * **Annealing (Epochs 3–18):** Linearly ramps filtering strength from `0.0` to `1.0` using a Lorentzian keep-rate curve (`1 / (1 + (cp / scale_cp)^2)`), progressively discarding lopsided blowouts (`>500 cp`) so the narrow hidden layer focuses its capacity on subtle, balanced positions (`0–225 cp`).
 
-## 7. Playing Level
+## 6. Playing Level
 
 The Chess AI has been tested against ELO 3200+ Chess.com bots - Both the Chess.com and AlanBot engines are capped at 1.5 second evaluation time in a blitz setting as a smoke test. 
 

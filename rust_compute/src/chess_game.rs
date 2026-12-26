@@ -20,7 +20,7 @@ pub const MAX_DEPTH: i8 = 63;
 // termination signal to the other threads.
 
 // The other threads the single every 2048 executions
-pub const MAX_Q_PLY: i16 = 12;
+pub const MAX_Q_PLY: i16 = 16;
 
 pub const INFINITY: i16 = 32000;
 pub const MATE_VALUE: i16 = 30000;
@@ -55,7 +55,6 @@ pub fn recommended_cache_mb(threads: usize, time_limit_secs: u64) -> usize {
 }
 
 static EVAL_NNUE: OnceLock<Box<NnueNetwork>> = OnceLock::new();
-static L1_CLASSIFIER_NET: OnceLock<Box<L1Classifier>> = OnceLock::new();
 
 pub fn load_eval_nnue(model_path: &str) -> Result<&'static NnueNetwork, String> {
     if let Some(nnue) = EVAL_NNUE.get() {
@@ -69,23 +68,10 @@ pub fn load_eval_nnue(model_path: &str) -> Result<&'static NnueNetwork, String> 
     Ok(EVAL_NNUE.get_or_init(|| network_box).as_ref())
 }
 
-/// Pure Rust shared loader for L1Classifier (usable by both UCI and Python)
-pub fn load_l1_classifier(classifier_path: &str) -> Result<&'static L1Classifier, String> {
-    if let Some(classifier) = L1_CLASSIFIER_NET.get() {
-        return Ok(classifier.as_ref());
-    }
-
-    let classifier_box = L1Classifier::load_from_file(classifier_path)
-        .map_err(|e| format!("Failed to load L1Classifier model at '{}': {}", classifier_path, e))?;
-
-    Ok(L1_CLASSIFIER_NET.get_or_init(|| classifier_box).as_ref())
-}
-
 #[pyclass]
 pub struct ChessGame {
     _transposition_table: Arc<TranspositionTable>,
     _nnue_network: &'static NnueNetwork,
-    _l1_classifier: &'static L1Classifier,
 
     worker_channels: Vec<Sender<SearchCommand>>, 
     search_result_channel: Receiver<WorkerSearchResult>,
@@ -151,9 +137,6 @@ impl ChessGame {
         let _nnue_network: &'static NnueNetwork = load_eval_nnue(MODEL_PATH)
             .expect("Catastrophic Initializer Failure: Could not load NNUE model file matrices");
 
-        let _l1_classifier: &'static L1Classifier = load_l1_classifier(CLASSIFIER_MODEL_PATH)
-            .expect("Catastrophic Initializer Failure: Could not load L1Classifier model file");
-
         let _transposition_table = Arc::new(TranspositionTable::new(cache_mb));
         
         // 4. Create a Fleet of Workers to maintain in between
@@ -183,7 +166,7 @@ impl ChessGame {
 
             thread::spawn(move || {
                 let mut search_worker = SearchWorker::new(
-                    tt_arc, _nnue_network, _l1_classifier, stop_signal_clone, thread_id);
+                    tt_arc, _nnue_network, stop_signal_clone, thread_id);
 
                 // Worker Thread Execution
                 while let Ok(command) = worker_reciever.recv() {
@@ -216,7 +199,6 @@ impl ChessGame {
         Self {
             _transposition_table,
             _nnue_network,
-            _l1_classifier,
 
             worker_channels,
             search_result_channel: main_reciever,

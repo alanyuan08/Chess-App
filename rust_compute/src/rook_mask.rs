@@ -244,16 +244,16 @@ pub fn compute_rook_magic(sq: usize) -> u64 {
 }
 
 pub fn rook_moves(
-    chess_board: &mut ChessBoard,
+    chess_board: &ChessBoard,
     player_index: usize,
     opp_index: usize,
     moves: &mut ArrayVec<ForwardMove, 128>,
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
-    see_threshold: i16,
 ) {
     let mut rook_bitboard = chess_board.rooks[player_index];
     let attacker_idx = (player_index * 6) + (BoardPiece::WROOK as usize);
+    let attacker_val: i16 = 500;
 
     while rook_bitboard != 0 {
         let rook = rook_bitboard.trailing_zeros() as u8;
@@ -281,18 +281,12 @@ pub fn rook_moves(
 
             let victim_piece = chess_board.mailbox_piece(target);
             let victim_val = piece_value(victim_piece);
-            let attacker_val: i16 = 500;
             let mvv_lva = (victim_val * 10) - attacker_val;
 
             let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
 
-            // Evaluate the exchange sequence starting with the rook
-            let see_score = chess_board.see(rook, target, attacker_val, victim_val);
-            let effective_see = see_score + (cap_hist / 32);
-
-            // Good/equal captures (or history-rescued exchange sacrifices) -> +10_000; losing captures -> -10_000
-            let tier_sign = ((effective_see >= see_threshold) as i16) * 2 - 1;
-            let pv_score = (tier_sign * 10_000) + mvv_lva + (cap_hist / 4);
+            // Pure MVV-LVA + capture_history ordering without SEE overhead
+            let pv_score = 10_000 + mvv_lva + (cap_hist / 4);
 
             moves.push(ForwardMove {
                 start_sq: rook,

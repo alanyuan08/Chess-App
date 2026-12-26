@@ -32,16 +32,16 @@ pub const KNIGHT_ATTACKS: [u64; 64] = {
 };
 
 pub fn knight_moves(
-    chess_board: &mut ChessBoard,
+    chess_board: &ChessBoard,
     player_index: usize,
     opp_index: usize,
     moves: &mut ArrayVec<ForwardMove, 128>,
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
-    see_threshold: i16,
 ) {
     let mut knight_bitboard = chess_board.knights[player_index];
     let attacker_idx = (player_index * 6) + (BoardPiece::WKNIGHT as usize);
+    let attacker_val: i16 = 300;
 
     while knight_bitboard != 0 {
         let knight = knight_bitboard.trailing_zeros() as u8;
@@ -69,18 +69,12 @@ pub fn knight_moves(
 
             let victim_piece = chess_board.mailbox_piece(target);
             let victim_val = piece_value(victim_piece);
-            let attacker_val: i16 = 300;
             let mvv_lva = (victim_val * 10) - attacker_val;
 
             let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
 
-            // Evaluate the exchange sequence starting with the knight
-            let see_score = chess_board.see(knight, target, attacker_val, victim_val);
-            let effective_see = see_score + (cap_hist / 32);
-
-            // Good/equal captures (or history-rescued sacrifices) -> +10_000; losing captures -> -10_000
-            let tier_sign = ((effective_see >= see_threshold) as i16) * 2 - 1;
-            let pv_score = (tier_sign * 10_000) + mvv_lva + (cap_hist / 4);
+            // Pure MVV-LVA + capture_history ordering without SEE overhead
+            let pv_score = 10_000 + mvv_lva + (cap_hist / 4);
 
             moves.push(ForwardMove {
                 start_sq: knight,

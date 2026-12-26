@@ -64,125 +64,102 @@ pub const KING_ATTACKS: [u64; 64] = {
 };
 
 pub fn king_moves(
-    chess_board: &mut ChessBoard,
+    chess_board: &ChessBoard,
     player_index: usize,
     opp_index: usize,
     moves: &mut ArrayVec<ForwardMove, 128>,
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
 ) {
-    let mut king_bitboard = chess_board.kings[player_index];
+    let king_bitboard = chess_board.kings[player_index];
+    let king = king_bitboard.trailing_zeros() as u8;
+    let king_attack_paths = KING_ATTACKS[king as usize];
     let attacker_idx = (player_index * 6) + (BoardPiece::WKING as usize);
 
-    while king_bitboard != 0 {
-        let king = king_bitboard.trailing_zeros() as u8;
-        let king_attack_paths = KING_ATTACKS[king as usize];
-
-        if !only_tactical {
-            // 1. Pseudo-legal quiet king moves (legality deferred to make_move)
-            let mut king_moves = king_attack_paths & !chess_board.occupied;
-            while king_moves != 0 {
-                let target = king_moves.trailing_zeros() as u8;
-                moves.push(ForwardMove {
-                    start_sq: king,
-                    end_sq: target,
-                    capture_sq: target,
-                    move_type: MoveFlag::MOVE,
-                    pv_score: 0,
-                });
-                king_moves &= king_moves - 1;
-            }
-
-            // 2. Castling (must verify transit & start squares are not attacked)
-            let rights = chess_board.castle_rights();
-            let occupied = chess_board.occupied;
-
-            match chess_board.active_player() {
-                Side::WHITE => {
-                    let can_kingside = (rights & WHITE_KINGSIDE) != 0
-                        && (WHITE_KINGSIDE_MOVE_PATH & occupied) == 0;
-                    let can_queenside = (rights & WHITE_QUEENSIDE) != 0
-                        && (WHITE_QUEENSIDE_MOVE_PATH & occupied) == 0;
-
-                    if can_kingside || can_queenside {
-                        let opponent_attacks = chess_board.compute_attack_targets(chess_board.opponent_player());
-
-                        if can_kingside && (WHITE_KINGSIDE_PATH & opponent_attacks) == 0 {
-                            moves.push(ForwardMove {
-                                start_sq: king,
-                                end_sq: king + 2,
-                                capture_sq: king + 2,
-                                move_type: MoveFlag::KINGSIDECASTLE,
-                                pv_score: 0,
-                            });
-                        }
-
-                        if can_queenside && (WHITE_QUEENSIDE_PATH & opponent_attacks) == 0 {
-                            moves.push(ForwardMove {
-                                start_sq: king,
-                                end_sq: king - 2,
-                                capture_sq: king - 2,
-                                move_type: MoveFlag::QUEENSIDECASTLE,
-                                pv_score: 0,
-                            });
-                        }
-                    }
-                }
-                Side::BLACK => {
-                    let can_kingside = (rights & BLACK_KINGSIDE) != 0
-                        && (BLACK_KINGSIDE_MOVE_PATH & occupied) == 0;
-                    let can_queenside = (rights & BLACK_QUEENSIDE) != 0
-                        && (BLACK_QUEENSIDE_MOVE_PATH & occupied) == 0;
-
-                    if can_kingside || can_queenside {
-                        let opponent_attacks = chess_board.compute_attack_targets(chess_board.opponent_player());
-
-                        if can_kingside && (BLACK_KINGSIDE_PATH & opponent_attacks) == 0 {
-                            moves.push(ForwardMove {
-                                start_sq: king,
-                                end_sq: king + 2,
-                                capture_sq: king + 2,
-                                move_type: MoveFlag::KINGSIDECASTLE,
-                                pv_score: 0,
-                            });
-                        }
-
-                        if can_queenside && (BLACK_QUEENSIDE_PATH & opponent_attacks) == 0 {
-                            moves.push(ForwardMove {
-                                start_sq: king,
-                                end_sq: king - 2,
-                                capture_sq: king - 2,
-                                move_type: MoveFlag::QUEENSIDECASTLE,
-                                pv_score: 0,
-                            });
-                        }
-                    }
-                }
-                Side::NONE => {}
-            }
-        }
-
-        // 3. Pseudo-legal king captures (legality deferred to make_move)
-        let mut king_captures = king_attack_paths & chess_board.all_pieces[opp_index];
-        while king_captures != 0 {
-            let target = king_captures.trailing_zeros() as u8;
-
-            let victim_piece = chess_board.mailbox_piece(target);
-            let victim_val = piece_value(victim_piece);
-            let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
-
-            let pv_score: i16 = 10_000 + (victim_val * 10) + (cap_hist / 4);
-
+    if !only_tactical {
+        // 1. Pseudo-legal quiet king moves (legality deferred to make_move)
+        let mut quiet_moves = king_attack_paths & !chess_board.occupied;
+        while quiet_moves != 0 {
+            let target = quiet_moves.trailing_zeros() as u8;
             moves.push(ForwardMove {
                 start_sq: king,
                 end_sq: target,
                 capture_sq: target,
-                move_type: MoveFlag::CAPTURE,
-                pv_score,
+                move_type: MoveFlag::MOVE,
+                pv_score: 0,
             });
-            king_captures &= king_captures - 1;
+            quiet_moves &= quiet_moves - 1;
         }
 
-        king_bitboard &= king_bitboard - 1;
+        // 2. Castling (unified across White and Black via player_index)
+        let (ks_flag, qs_flag, ks_empty, qs_empty, ks_safe, qs_safe) = match chess_board.active_player() {
+            Side::WHITE => (
+                WHITE_KINGSIDE,
+                WHITE_QUEENSIDE,
+                WHITE_KINGSIDE_MOVE_PATH,
+                WHITE_QUEENSIDE_MOVE_PATH,
+                WHITE_KINGSIDE_PATH,
+                WHITE_QUEENSIDE_PATH,
+            ),
+            Side::BLACK => (
+                BLACK_KINGSIDE,
+                BLACK_QUEENSIDE,
+                BLACK_KINGSIDE_MOVE_PATH,
+                BLACK_QUEENSIDE_MOVE_PATH,
+                BLACK_KINGSIDE_PATH,
+                BLACK_QUEENSIDE_PATH,
+            ),
+            Side::NONE => return,
+        };
+
+        let rights = chess_board.castle_rights();
+        let occupied = chess_board.occupied;
+        let can_ks = (rights & ks_flag) != 0 && (ks_empty & occupied) == 0;
+        let can_qs = (rights & qs_flag) != 0 && (qs_empty & occupied) == 0;
+
+        if can_ks || can_qs {
+            let opponent_attacks = chess_board.compute_attack_targets(chess_board.opponent_player());
+
+            if can_ks && (ks_safe & opponent_attacks) == 0 {
+                moves.push(ForwardMove {
+                    start_sq: king,
+                    end_sq: king + 2,
+                    capture_sq: king + 2,
+                    move_type: MoveFlag::KINGSIDECASTLE,
+                    pv_score: 0,
+                });
+            }
+
+            if can_qs && (qs_safe & opponent_attacks) == 0 {
+                moves.push(ForwardMove {
+                    start_sq: king,
+                    end_sq: king - 2,
+                    capture_sq: king - 2,
+                    move_type: MoveFlag::QUEENSIDECASTLE,
+                    pv_score: 0,
+                });
+            }
+        }
+    }
+
+    // 3. Pseudo-legal king captures (consistent MVV-LVA formula with attacker_val = 0 or king value)
+    let mut king_captures = king_attack_paths & chess_board.all_pieces[opp_index];
+    while king_captures != 0 {
+        let target = king_captures.trailing_zeros() as u8;
+
+        let victim_piece = chess_board.mailbox_piece(target);
+        let victim_val = piece_value(victim_piece);
+        let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
+
+        let pv_score = 10_000 + (victim_val * 10) + (cap_hist / 4);
+
+        moves.push(ForwardMove {
+            start_sq: king,
+            end_sq: target,
+            capture_sq: target,
+            move_type: MoveFlag::CAPTURE,
+            pv_score,
+        });
+        king_captures &= king_captures - 1;
     }
 }

@@ -66,7 +66,7 @@ pub fn black_en_passant_attacks(black_pawns: u64, en_passant_sq: u8) -> u64 {
 }
 
 pub fn white_pawn_moves(
-    chess_board: &mut ChessBoard,
+    chess_board: &ChessBoard,
     player_index: usize,
     opp_index: usize,
     moves: &mut ArrayVec<ForwardMove, 128>,
@@ -162,10 +162,10 @@ pub fn white_pawn_moves(
         let target = left_capture_no_promotion.trailing_zeros() as u8;
 
         let victim_piece = chess_board.mailbox_piece(target);
-        let captured_piece_val = piece_value(victim_piece);
+        let victim_val = piece_value(victim_piece);
         let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
 
-        let pv_score = 10_000 + (captured_piece_val * 10) - 100 + (cap_hist / 4);
+        let pv_score = 10_000 + (victim_val * 10) - 100 + (cap_hist / 4);
 
         moves.push(ForwardMove {
             start_sq: target - 7,
@@ -201,15 +201,16 @@ pub fn white_pawn_moves(
     let mut left_capture_promotion = left_captures & RANK_8;
     while left_capture_promotion != 0 {
         let target = left_capture_promotion.trailing_zeros() as u8;
+        let victim_val = piece_value(chess_board.mailbox_piece(target));
+
         moves.push(ForwardMove {
             start_sq: target - 7,
             end_sq: target,
             capture_sq: target,
             move_type: MoveFlag::PROMOTIONQUEEN,
-            pv_score: 30_000,
+            pv_score: 30_000 + victim_val,
         });
 
-        // Under-promotions: Pushed past 1000 so they are evaluated after quiet moves
         if !only_tactical {
             moves.push(ForwardMove {
                 start_sq: target - 7,
@@ -239,15 +240,16 @@ pub fn white_pawn_moves(
     let mut right_capture_promotion = right_captures & RANK_8;
     while right_capture_promotion != 0 {
         let target = right_capture_promotion.trailing_zeros() as u8;
+        let victim_val = piece_value(chess_board.mailbox_piece(target));
+
         moves.push(ForwardMove {
             start_sq: target - 9,
             end_sq: target,
             capture_sq: target,
             move_type: MoveFlag::PROMOTIONQUEEN,
-            pv_score: 30_000,
+            pv_score: 30_000 + victim_val,
         });
 
-        // Under-promotions: Pushed past 1000 so they are evaluated after quiet moves
         if !only_tactical {
             moves.push(ForwardMove {
                 start_sq: target - 9,
@@ -274,9 +276,7 @@ pub fn white_pawn_moves(
         right_capture_promotion &= right_capture_promotion - 1;
     }
 
-    // --- Aggregating En Passant
-    // NOTE - move_piece is the heaviest operation, start_sq / end_sq should be the 
-    // start / end location of the pawn being moved 
+    // --- Aggregating En Passant ---
     let pawn_victim_idx = BoardPiece::BPAWN as usize;
 
     let mut left_attackers = (en_passant_board >> 9) & NOT_H_FILE & white_pawns;
@@ -313,7 +313,7 @@ pub fn white_pawn_moves(
 }
 
 pub fn black_pawn_moves(
-    chess_board: &mut ChessBoard,
+    chess_board: &ChessBoard,
     player_index: usize,
     opp_index: usize,
     moves: &mut ArrayVec<ForwardMove, 128>,
@@ -371,7 +371,7 @@ pub fn black_pawn_moves(
             pv_score: 30_000,
         });
 
-        // Under-promotions: Pushed past 1000 so they are evaluated after quiet moves
+        // Under-promotions: Pushed below 0 so they are evaluated after quiet moves
         if !only_tactical {
             moves.push(ForwardMove {
                 start_sq: target + 8,
@@ -409,10 +409,10 @@ pub fn black_pawn_moves(
         let target = left_capture_no_promotion.trailing_zeros() as u8;
 
         let victim_piece = chess_board.mailbox_piece(target);
-        let captured_piece_val = piece_value(victim_piece);
+        let victim_val = piece_value(victim_piece);
         let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
 
-        let pv_score = 10_000 + (captured_piece_val * 10) - 100 + (cap_hist / 4);
+        let pv_score = 10_000 + (victim_val * 10) - 100 + (cap_hist / 4);
 
         moves.push(ForwardMove {
             start_sq: target + 9,
@@ -429,10 +429,10 @@ pub fn black_pawn_moves(
         let target = right_capture_no_promotion.trailing_zeros() as u8;
 
         let victim_piece = chess_board.mailbox_piece(target);
-        let captured_piece_val = piece_value(victim_piece);
+        let victim_val = piece_value(victim_piece);
         let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
 
-        let pv_score = 10_000 + (captured_piece_val * 10) - 100 + (cap_hist / 4);
+        let pv_score = 10_000 + (victim_val * 10) - 100 + (cap_hist / 4);
 
         moves.push(ForwardMove {
             start_sq: target + 7,
@@ -448,16 +448,17 @@ pub fn black_pawn_moves(
     let mut left_capture_promotion = left_captures & RANK_1;
     while left_capture_promotion != 0 {
         let target = left_capture_promotion.trailing_zeros() as u8;
+        let victim_val = piece_value(chess_board.mailbox_piece(target));
 
         moves.push(ForwardMove {
             start_sq: target + 9,
             end_sq: target,
             capture_sq: target,
             move_type: MoveFlag::PROMOTIONQUEEN,
-            pv_score: 30_000,
+            pv_score: 30_000 + victim_val,
         });
 
-        // Under-promotions: Pushed past 1000 so they are evaluated after quiet moves
+        // Under-promotions: Pushed below 0 so they are evaluated after quiet moves
         if !only_tactical {
             moves.push(ForwardMove {
                 start_sq: target + 9,
@@ -487,16 +488,17 @@ pub fn black_pawn_moves(
     let mut right_capture_promotion = right_captures & RANK_1;
     while right_capture_promotion != 0 {
         let target = right_capture_promotion.trailing_zeros() as u8;
+        let victim_val = piece_value(chess_board.mailbox_piece(target));
 
         moves.push(ForwardMove {
             start_sq: target + 7,
             end_sq: target,
             capture_sq: target,
             move_type: MoveFlag::PROMOTIONQUEEN,
-            pv_score: 30_000,
+            pv_score: 30_000 + victim_val,
         });
 
-        // Under-promotions: Pushed past 1000 so they are evaluated after quiet moves
+        // Under-promotions: Pushed below 0 so they are evaluated after quiet moves
         if !only_tactical {
             moves.push(ForwardMove {
                 start_sq: target + 7,
