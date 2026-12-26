@@ -23,7 +23,6 @@ const EN_PASSANT_INDEX_LUT: [usize; 65] = {
     lut
 };
 
-
 #[cfg_attr(target_arch = "aarch64", repr(C, align(128)))]
 #[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
 pub struct ZobristKeys {

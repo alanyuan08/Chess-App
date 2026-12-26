@@ -56,6 +56,7 @@ impl TTEntry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         full_hash: u64,
         start_sq: u8,

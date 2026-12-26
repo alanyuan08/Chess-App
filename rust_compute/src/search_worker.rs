@@ -121,7 +121,7 @@ impl SearchWorker {
         self.age = self.age.wrapping_add(1);
 
         let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
-        let static_a: i16 = self.static_eval(0);
+        let static_a: i16 = self.static_eval();
         // Main NNUE value dataset mode (`cut == false`):
         // Fast zero-window scout search at exactly 55 cp [static_a + 54, static_a + 55]
         let alpha = static_a.saturating_add(54);
@@ -286,9 +286,9 @@ impl SearchWorker {
 
     fn get_aspiration_delta(score: i16) -> i16 {
         let s = score as i32;
-        // 18 cp base at 0 cp; adds ~2 cp at 150 cp, ~21 cp at 500 cp, caps at 75 cp
-        let dynamic_pad = ((s * s) / 12_000).min(75) as i16;
-        18 + dynamic_pad
+        // 12 cp base at 0 cp; adds ~1 cp at 150 cp, ~15 cp at 500 cp, caps at 60 cp
+        let dynamic_pad = ((s * s) / 16_000).min(60) as i16;
+        12 + dynamic_pad
     }
 
     // Search Entry Point
@@ -553,11 +553,11 @@ impl SearchWorker {
     }
 
     // Static Eval
-    fn static_eval(&mut self, ply: i16) -> i16 {
+    fn static_eval(&mut self) -> i16 {
         self.chess_board.evaluate(
-            &mut self.board_accumulator, 
-            &mut self.thread_buffer, 
-            &mut self.acc_dirty[ply as usize],
+            &mut self.board_accumulator,
+            &mut self.thread_buffer,
+            &mut self.acc_dirty[self.history_index],
         )
     }
 
@@ -702,7 +702,7 @@ impl SearchWorker {
         let static_eval = if king_in_check {
             0
         } else {
-            self.static_eval(ply)
+            self.static_eval()
         };
 
         let abs_eval = static_eval.saturating_abs();
@@ -916,7 +916,6 @@ impl SearchWorker {
                 (0, 0, 0)
             };
 
-
             // Record move at current ply BEFORE recursing so child plies can index Continuation History
             self.move_stack[ply_idx] = (mover, forward_move.end_sq as usize);
 
@@ -928,8 +927,6 @@ impl SearchWorker {
                 continue;
             }
 
-            legal_moves_played += 1;
-
             let move_gives_check = self.chess_board.is_in_check();
 
             // Apply Futility / Late Move Pruning if the quiet move did not give check
@@ -937,6 +934,8 @@ impl SearchWorker {
                 self.process_backward_move();
                 continue;
             }
+
+            legal_moves_played += 1;
 
             // 3. Frontier Extension: extend checking moves or promotions right at the PV horizon
             let extend_frontier = (depth == 1)
@@ -1203,7 +1202,7 @@ impl SearchWorker {
 
         // 3. Hard Depth/Ply Cap: prevents check-evasion explosions and stack overflows
         if q_ply >= MAX_Q_PLY {
-            let stand_pat = self.static_eval(ply);
+            let stand_pat = self.static_eval();
             return SearchResult {
                 score: stand_pat,
                 best_move: ForwardMove::NULL_MOVE,
@@ -1229,7 +1228,7 @@ impl SearchWorker {
         let mut search_quiet_checks = false;
 
         if !king_in_check {
-            static_eval = self.static_eval(ply);
+            static_eval = self.static_eval();
             best_score = static_eval;
 
             // Determine if quiet checks will be searched BEFORE validating TT depth
