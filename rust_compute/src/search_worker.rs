@@ -863,7 +863,31 @@ impl SearchWorker {
         let tighten_lmp = (is_high_confidence && (static_eval + 70 < alpha)) as i16;
         let lmp_limit = (3 + depth_sq) - tighten_lmp * (1 + (depth_sq + 1) / 2);
 
+        // SEE margins
+        let can_see_prune = can_prune_safely && (depth <= 8);
+        let quiet_see_margin = -50 * (depth as i16);
+        let capture_see_margin = -20 * depth_sq;
+
+        // History Leaf Pruning (depth <= 3): prune quiet moves with terrible combined history
+        let can_hist_prune = can_prune_safely && (depth <= 3);
+        let hist_prune_threshold = -2000 * (depth as i32);
+
         let stm = self.chess_board.active_player() as usize;
+
+        // LMR Pruning
+        let p1_ctx = if ply_idx >= 1 && self.move_stack[ply_idx - 1].0 != BoardPiece::NONE {
+            let (p1_mover, p1_to) = self.move_stack[ply_idx - 1];
+            Some((p1_mover as usize, p1_to))
+        } else {
+            None
+        };
+
+        let p2_ctx = if ply_idx >= 2 && self.move_stack[ply_idx - 2].0 != BoardPiece::NONE {
+            let (p2_mover, p2_to) = self.move_stack[ply_idx - 2];
+            Some((p2_mover as usize, p2_to))
+        } else {
+            None
+        };
 
         // Track searched legal moves so they receive history malus if a later move fails high
         let mut failed_quiets = [(ForwardMove::NULL_MOVE, BoardPiece::NONE); 64];
@@ -889,13 +913,49 @@ impl SearchWorker {
 
             let lmr_move_threshold = 1 + (is_pv as i16);
 
+            // Fetch mover early so we can compute combined quiet history for pruning & LMR
+            let mover = self.chess_board.mailbox_piece(forward_move.start_sq);
+            let combined_quiet_hist = if is_quiet {
+                let b_hist = self.butterfly_history[stm][forward_move.start_sq as usize]
+                    [forward_move.end_sq as usize] as i32;
+                let c1_hist = p1_ctx.map_or(0, |(p1_m, p1_t)| {
+                    self.cont_history_1ply[p1_m][p1_t][mover as usize][forward_move.end_sq as usize] as i32
+                });
+                let c2_hist = p2_ctx.map_or(0, |(p2_m, p2_t)| {
+                    self.cont_history_2ply[p2_m][p2_t][mover as usize][forward_move.end_sq as usize] as i32
+                });
+                b_hist + c1_hist + c2_hist
+            } else {
+                0
+            };
+
             // 1. Pre-Move Pruning Gates: only call `gives_check` if the move is eligible to be pruned
             let will_pre_prune = legal_moves_played > 0
                 && is_quiet
                 && !is_killer
-                && (can_static_fp || (can_lmp && (legal_moves_played as i16) > lmp_limit));
+                && (can_static_fp
+                    || (can_lmp && (legal_moves_played as i16) > lmp_limit)
+                    || (can_hist_prune && combined_quiet_hist < hist_prune_threshold));
 
-            // 2. Lazy `gives_check` for Frontier Extension & LMR (must include losing captures if LMR reduces them)
+            // 2. Main-Search SEE Pruning (shallow depths, non-PV, not in check, past move 0)
+            if !will_pre_prune
+                && can_see_prune
+                && legal_moves_played > 0
+                && !is_killer
+                && !is_promotion
+            {
+                let see_margin = if is_quiet {
+                    quiet_see_margin
+                } else {
+                    capture_see_margin
+                };
+
+                if !self.chess_board.see_ge(forward_move, see_margin) {
+                    continue;
+                }
+            }
+
+            // 3. Lazy `gives_check` for Frontier Extension & LMR (must include losing captures if LMR reduces them)
             let is_losing_capture = !will_pre_prune
                 && is_capture
                 && !is_promotion
