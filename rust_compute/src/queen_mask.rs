@@ -5,14 +5,16 @@ use crate::chess_board::*;
 use arrayvec::ArrayVec;
 
 pub fn queen_moves(
-    chess_board: &mut ChessBoard, 
-    player_index: usize, 
+    chess_board: &ChessBoard,
+    player_index: usize,
     opp_index: usize,
-    moves: &mut ArrayVec::<ForwardMove, 256>,
-    only_tactical: bool 
-)  {
-
+    moves: &mut ArrayVec<ForwardMove, 128>,
+    only_tactical: bool,
+    capture_history: &[[[i16; 13]; 64]; 13],
+) {
     let mut queen_bitboard = chess_board.queens[player_index];
+    let attacker_idx = (player_index * 6) + (BoardPiece::WQUEEN as usize);
+    let attacker_val: i16 = 900;
 
     while queen_bitboard != 0 {
         let queen = queen_bitboard.trailing_zeros() as u8;
@@ -25,12 +27,12 @@ pub fn queen_moves(
             let mut queen_moves = total_attacks & !chess_board.occupied;
             while queen_moves != 0 {
                 let target = queen_moves.trailing_zeros() as u8;
-                moves.push(ForwardMove { 
-                    start_sq: queen, 
-                    end_sq: target, 
+                moves.push(ForwardMove {
+                    start_sq: queen,
+                    end_sq: target,
                     capture_sq: target,
-                    move_type: MoveFlag::MOVE, 
-                    pv_score: 0 
+                    move_type: MoveFlag::MOVE,
+                    pv_score: 0,
                 });
                 queen_moves &= queen_moves - 1;
             }
@@ -40,15 +42,21 @@ pub fn queen_moves(
         while queen_captures != 0 {
             let target = queen_captures.trailing_zeros() as u8;
 
-            let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-            let pv_score = 10_000 + (captured_piece_val * 10) - 900; 
+            let victim_piece = chess_board.mailbox_piece(target);
+            let victim_val = piece_value(victim_piece);
+            let mvv_lva = (victim_val * 10) - attacker_val;
 
-            moves.push(ForwardMove { 
-                start_sq: queen, 
-                end_sq: target, 
+            let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
+
+            // Pure MVV-LVA + capture_history ordering without SEE overhead
+            let pv_score = 10_000 + mvv_lva + (cap_hist / 4);
+
+            moves.push(ForwardMove {
+                start_sq: queen,
+                end_sq: target,
                 capture_sq: target,
-                move_type: MoveFlag::CAPTURE, 
-                pv_score 
+                move_type: MoveFlag::CAPTURE,
+                pv_score,
             });
             queen_captures &= queen_captures - 1;
         }

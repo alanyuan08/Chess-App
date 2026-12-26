@@ -6,8 +6,9 @@ rand = "0.9"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "fat"          # Allows cross-crate inlining for PGO
+codegen-units = 1    # Gives LLVM whole-program visibility for optimal block layout
+panic = "abort"      # Removes stack-unwinding metadata from hot search functions
 
 [build]
 # Forces the compiler to auto-vectorize loops into AVX2 / Neon SIMD registers
@@ -27,4 +28,8 @@ features = ["abi3-py38"]
 
 [lib]
 name = "rust_compute"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[project]
+name = "uci"
+version = "0.1.0"

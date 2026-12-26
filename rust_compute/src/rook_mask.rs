@@ -1,4 +1,6 @@
-use std::sync::LazyLock;
+use std::cell::UnsafeCell;
+use std::sync::Once;
+
 use crate::move_command::*;
 use crate::chess_board::*;
 use arrayvec::ArrayVec;
@@ -40,19 +42,6 @@ pub const ROOK_OFFSETS: [u64; 64] = {
     offset
 };
 
-// Compute at Rook Magic at Runtime.
-pub static ROOK_MAGIC: LazyLock<[u64; 64]> = LazyLock::new(|| {
-    let mut magic_number = [0u64; 64];
-
-    let mut i = 0;
-    while i < 64 {
-        magic_number[i] = compute_rook_magic(i);
-        i += 1;
-    }
-
-    magic_number
-});
-
 /// Computes the total size of the rook attack table
 const fn rook_table_size() -> usize {
     let mut total = 0;
@@ -64,46 +53,68 @@ const fn rook_table_size() -> usize {
     total
 }
 
-// Compute Rook Attack after rook Magic is computed
 pub const ROOK_ATTACK_SIZE: usize = rook_table_size();
 
-pub static ROOK_ATTACKS: LazyLock<Box<[u64; ROOK_ATTACK_SIZE]>> = LazyLock::new(|| {
-    let mut rook_attack = Box::new([0u64; ROOK_ATTACK_SIZE]);
+static ROOK_MAGIC: AttackTable<64> = AttackTable(UnsafeCell::new([0; 64]));
+static ROOK_ATTACKS: AttackTable<ROOK_ATTACK_SIZE> =
+    AttackTable(UnsafeCell::new([0; ROOK_ATTACK_SIZE]));
+static INIT_ROOK: Once = Once::new();
 
-    for i in 0..64 {
-        let magic_number = ROOK_MAGIC[i];
-        let shift = ROOK_SHIFT[i];
+/// Initializes `ROOK_MAGIC` and `ROOK_ATTACKS` exactly once across all threads.
+/// Call this at the top of `main()` alongside `init_bishop_attacks()`.
+pub fn init_rook_attacks() {
+    INIT_ROOK.call_once(|| {
+        unsafe {
+            // SAFETY: `Once::call_once` guarantees exclusive mutable access to both inner arrays
+            // during initialization and blocks concurrent callers until completion.
+            let magic_numbers = &mut *ROOK_MAGIC.0.get();
+            let rook_attack = &mut *ROOK_ATTACKS.0.get();
 
-        let mask = ROOK_MASKS[i];
-        let offset = ROOK_OFFSETS[i];
+            for i in 0..64 {
+                let magic_number = compute_rook_magic(i);
+                magic_numbers[i] = magic_number;
 
-        let mut board = mask;
-        loop {
-            let index = (board.wrapping_mul(magic_number)) >> (64 - shift);
-            let attack = compute_rook_attacks(i, board);
-            rook_attack[(offset + index) as usize] = attack;
+                let shift = ROOK_SHIFT[i];
+                let mask = ROOK_MASKS[i];
+                let offset = ROOK_OFFSETS[i];
 
-            if board == 0 { break; } 
-            board = board.wrapping_sub(1) & mask;
+                let mut board = mask;
+                loop {
+                    let index = (board.wrapping_mul(magic_number)) >> (64 - shift);
+                    let attack = compute_rook_attacks(i, board);
+                    rook_attack[(offset + index) as usize] = attack;
+
+                    if board == 0 {
+                        break;
+                    }
+                    board = board.wrapping_sub(1) & mask;
+                }
+            }
         }
-    }
-
-    rook_attack
-});
+    });
+}
 
 // Retrieve the Rook Attack Paths for board / position
 pub fn rook_attack_paths(sq: u8, board: u64) -> u64 {
+    debug_assert!(
+        INIT_ROOK.is_completed(),
+        "init_rook_attacks() must be called before lookup"
+    );
+
     unsafe {
-        // SAFETY: Assumes `sq` is always within bounds (0..64) for all global arrays,
-        // and the computed index fits within the total size of `ROOK_ATTACKS`.
-        let magic_number = *ROOK_MAGIC.get_unchecked(sq as usize);
+        // SAFETY: `sq` is within 0..64, `INIT_ROOK` has completed initialization,
+        // and no thread mutates `ROOK_MAGIC` or `ROOK_ATTACKS` after initialization.
+        let magics = &*ROOK_MAGIC.0.get();
+        let table = &*ROOK_ATTACKS.0.get();
+
+        let magic_number = *magics.get_unchecked(sq as usize);
         let shift = *ROOK_SHIFT.get_unchecked(sq as usize);
         let mask = *ROOK_MASKS.get_unchecked(sq as usize);
         let offset = *ROOK_OFFSETS.get_unchecked(sq as usize);
 
         let index = ((board & mask).wrapping_mul(magic_number)) >> (64 - shift);
 
-        *ROOK_ATTACKS.get_unchecked((offset + index) as usize)
+        *table.get_unchecked((offset + index) as usize)
     }
 }
 
@@ -233,14 +244,16 @@ pub fn compute_rook_magic(sq: usize) -> u64 {
 }
 
 pub fn rook_moves(
-    chess_board: &mut ChessBoard, 
-    player_index: usize, 
+    chess_board: &ChessBoard,
+    player_index: usize,
     opp_index: usize,
-    moves: &mut ArrayVec::<ForwardMove, 256>,
-    only_tactical: bool
-)  {
-
+    moves: &mut ArrayVec<ForwardMove, 128>,
+    only_tactical: bool,
+    capture_history: &[[[i16; 13]; 64]; 13],
+) {
     let mut rook_bitboard = chess_board.rooks[player_index];
+    let attacker_idx = (player_index * 6) + (BoardPiece::WROOK as usize);
+    let attacker_val: i16 = 500;
 
     while rook_bitboard != 0 {
         let rook = rook_bitboard.trailing_zeros() as u8;
@@ -251,12 +264,12 @@ pub fn rook_moves(
             let mut rook_moves = rook_attack_paths & !chess_board.occupied;
             while rook_moves != 0 {
                 let target = rook_moves.trailing_zeros() as u8;
-                moves.push(ForwardMove { 
-                    start_sq: rook, 
+                moves.push(ForwardMove {
+                    start_sq: rook,
                     end_sq: target,
-                    capture_sq: target, 
-                    move_type: MoveFlag::MOVE, 
-                    pv_score: 0 
+                    capture_sq: target,
+                    move_type: MoveFlag::MOVE,
+                    pv_score: 0,
                 });
                 rook_moves &= rook_moves - 1;
             }
@@ -266,15 +279,21 @@ pub fn rook_moves(
         while rook_captures != 0 {
             let target = rook_captures.trailing_zeros() as u8;
 
-            let captured_piece_val = piece_value(chess_board.mailbox_piece(target));
-            let pv_score = 10_000 + (captured_piece_val * 10) - 500; 
+            let victim_piece = chess_board.mailbox_piece(target);
+            let victim_val = piece_value(victim_piece);
+            let mvv_lva = (victim_val * 10) - attacker_val;
 
-            moves.push(ForwardMove { 
-                start_sq: rook, 
-                end_sq: target, 
+            let cap_hist = capture_history[attacker_idx][target as usize][victim_piece as usize];
+
+            // Pure MVV-LVA + capture_history ordering without SEE overhead
+            let pv_score = 10_000 + mvv_lva + (cap_hist / 4);
+
+            moves.push(ForwardMove {
+                start_sq: rook,
+                end_sq: target,
                 capture_sq: target,
-                move_type: MoveFlag::CAPTURE, 
-                pv_score 
+                move_type: MoveFlag::CAPTURE,
+                pv_score,
             });
             rook_captures &= rook_captures - 1;
         }

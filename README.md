@@ -4,11 +4,13 @@
 
 - **Presentation Layer:** Python PySide6 for drag and drop interface
   
-- **Compute Engine:** Rust Maturin for Adversarial Search - Negamax with Quiescence Search with advanced pruning techniques such as Killer Move Heuristics, Static Exchange Evaluation, Late Move Reduction, Principal Variation Search, and Null-Move Pruning.
+- **Compute Engine:** Rust Maturin for Adversarial Search - Negamax with Quiescence Search with advanced pruning techniques such as Killer Move Heuristics, Aspiration Window, Reverse Futility Pruning, Late Move Reduction, Principal Variation Search, Butterfly / Capture and Continuation History, and Null-Move Pruning. The engine uses Static Exchange Evaluation and Volatility Index for Move Ordering. 
 
-  The engine processes 18+ million nodes per second on Apple M4 Pro (8 Performance Threads) and averages 22+ depth on 10 second search. 
+The engine processes 16+ million nodes per second on Apple M4 Pro (8 Performance Threads) and averages 24+ depth on 10 second search. 
 
 - **Move Generation:** BitBoard for board representation and BitBoard Magic Number to calculate moves for sliding pieces. 
+
+- **Lazy SMP Multi-Threading:** Lazy SMP Multi-Threading for Multi-Thread Coordination 
 
 - **Evaluation:** Self-trained NNUE (Dual-Perspective HalfKA) using Lichess FEN -> Score Positions.
 
@@ -84,13 +86,13 @@ This yields a total of **230,777,250 unique positions**.
 
 - **Schedule & Batching Dynamics:** 
   * **Total Duration:** 30 epochs.
-  * **Training Size:** 219,248,633
-  * **Validation Size:** 11,528,617
+  * **Training Size:** 118,019,089
+  * **Validation Size:** 6,211,585
   * **Batch Size:** 8,192 positions per step.
 - **Training Error:**
-  * **Average Centipawn Error for positons +/- 2.5 Pawn Units**: 25 Centipawns
+  * **Average Centipawn Error for positons +/- 1.5 Pawn Units**: 30 Centipawns 
 
-### 5. Synchronized Optimization Schedules
+## 5. Synchronized Optimization Schedules
 
 The network is trained using a three-stage optimization and data-filtering strategy designed to maximize positional accuracy inside a compact `32 -> 32` architecture:
 
@@ -109,12 +111,12 @@ The Chess AI has been tested against ELO 3200+ Chess.com bots - Both the Chess.c
 
 - **Future Roadmap:** This engine has not been officially ratified by Computer Chess Rating Lists
 
-## 7. Running the App
+## 8. Running the App
 
 Playing as [black|white]
 - /run.sh [black|white]
 
-## 8. Contact
+## 9. Contact
 
 Alan Yuan
 

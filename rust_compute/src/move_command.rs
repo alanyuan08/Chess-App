@@ -1,3 +1,8 @@
+use std::cell::UnsafeCell;
+
+pub(crate) struct AttackTable<const N: usize>(pub(crate) UnsafeCell<[u64; N]>);
+unsafe impl<const N: usize> Sync for AttackTable<N> {}
+
 #[derive(Debug, Clone, Copy)]
 #[repr(C)] // 6 Bytes
 pub struct ForwardMove {
@@ -17,6 +22,24 @@ impl ForwardMove {
         move_type: MoveFlag::NULL,
         pv_score: 0,
     };
+
+    pub fn is_quiet(&self) -> bool {
+        matches!(
+            self.move_type,
+            MoveFlag::MOVE
+                | MoveFlag::PAWNOPENMOVE
+                | MoveFlag::QUEENSIDECASTLE
+                | MoveFlag::KINGSIDECASTLE
+        )
+    }
+
+    pub fn is_capture(&self) -> bool {
+        matches!(
+            self.move_type,
+            MoveFlag::ENPASSANT
+                | MoveFlag::CAPTURE
+        )
+    }
 }
 
 // Custom PartialEq to exclude pv_score from equality checks
@@ -32,7 +55,7 @@ impl PartialEq for ForwardMove {
 impl Eq for ForwardMove {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C)] // 6 Bytes
+#[repr(C)] // Exact 7 bytes (register-sized!)
 pub struct UndoMove {
     pub start_sq: u8,
     pub end_sq: u8,
@@ -40,8 +63,8 @@ pub struct UndoMove {
     pub capture_sq: u8,
     pub prev_castle_rights: u8,
     pub prev_en_passant: u8,
-    
-    pub move_type: MoveFlag, 
+
+    pub move_type: MoveFlag,
     pub captured_piece: BoardPiece,
 }
 
@@ -151,20 +174,18 @@ pub enum BoardPiece {
     BKING = 12,
 }
 
+pub const TIER_BONUS: [i16; 2] = [-10_000, 10_000];
+
 impl BoardPiece {
     /// Maps the BoardPiece enum to a 0..11 integer matching your Python layout.
     /// Panic-free optimization since we filter out NONE at call sites.
-    #[inline(always)]
     pub fn to_nnue_type(self) -> u8 {
-        debug_assert!(self != BoardPiece::NONE);
         (self as u8) - 1
     }
-}
 
-/// Flips a square vertically for Black's perspective (e.g., square 0/a1 becomes 56/a8)
-#[inline(always)]
-pub fn flip_square(sq: u8) -> u8 {
-    sq ^ 63
+    pub fn to_victim_type(self) -> u8 {
+        self.to_nnue_type() % 6
+    }
 }
 
 pub const KING_BUCKET_MAP: [u8; 64] = [
@@ -187,7 +208,6 @@ pub const KING_BUCKET_MAP: [u8; 64] = [
 
 /// Computes the unique index [0..22528] for a piece from a specific player's perspective.
 /// Returns `None` if the piece is a King, signaling that it should not be added to the features.
-#[inline(always)]
 pub fn get_feature_index(
     king_sq: u8, 
     piece: BoardPiece, 
@@ -200,7 +220,7 @@ pub fn get_feature_index(
     let (k_sq, p_sq, b_orig_type) = if is_black_active {
         // Rotate 180 degrees vertically and invert side types for Black's perspective
         let inverted_type = (piece_type + 6) % 12;
-        (king_sq ^ 63, piece_sq ^ 63, inverted_type)
+        (king_sq ^ 56, piece_sq ^ 56, inverted_type)
     } else {
         (king_sq, piece_sq, piece_type)
     };
@@ -263,20 +283,21 @@ pub fn piece_value(piece_type: BoardPiece) -> i16 {
     }
 }
 
-pub fn piece_player(piece_type: BoardPiece) -> Side {
+// 0 = White / 1 = Black
+pub fn piece_player(piece_type: BoardPiece) -> usize {
     match piece_type {
         BoardPiece::WPAWN | BoardPiece::WBISHOP |
         BoardPiece::WKNIGHT | BoardPiece::WROOK |
         BoardPiece::WQUEEN | BoardPiece::WKING  => {
-            Side::WHITE
+            0
         },
         BoardPiece::BPAWN | BoardPiece::BBISHOP |
         BoardPiece::BKNIGHT | BoardPiece::BROOK |
         BoardPiece::BQUEEN | BoardPiece::BKING  => {
-            Side::BLACK
+            1
         },
         BoardPiece::NONE => {
-            Side::NONE
+            2
         },
     }
 }
