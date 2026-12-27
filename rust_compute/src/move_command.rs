@@ -107,6 +107,7 @@ impl UndoMove {
         acc_state: AccState::Dirty,
     };
 
+    #[allow(clippy::too_many_arguments)]
     pub const fn new(
         prev_zobrist_hash: u64,
         start_sq: u8,
