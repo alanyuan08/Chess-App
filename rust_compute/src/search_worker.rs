@@ -443,6 +443,8 @@ impl SearchWorker {
     fn process_forward_move(&mut self, forward_move: ForwardMove) {
         let prev_castle_rights = self.chess_board.castle_rights();
         let prev_en_passant = self.chess_board.en_passant();
+        let prev_zobrist_hash = self.chess_board.zobrist_hash();
+
         let parent_ply = self.history_index;
         let child_ply = parent_ply + 1;
 
@@ -473,6 +475,7 @@ impl SearchWorker {
         }
 
         self.history[parent_ply] = UndoMove {
+            prev_zobrist_hash,
             start_sq: forward_move.start_sq,
             end_sq: forward_move.end_sq,
             capture_sq: forward_move.capture_sq,
@@ -487,13 +490,10 @@ impl SearchWorker {
     }
 
     fn process_backward_move(&mut self) {
-        if self.history_index == 0 {
-            return;
-        }
-
         self.history_index -= 1;
         let undo_move = self.history[self.history_index];
-        self.chess_board.unmake_move();
+        
+        self.chess_board.decrement_ply();
 
         // ChessBoard Undo Move
         self.chess_board.unexecute_move(undo_move);
@@ -1380,7 +1380,7 @@ impl SearchWorker {
         );
 
         // 7. Quiescence Search Loop (Delta Pruning + SEE Placeholder)
-        const DELTA_MARGIN: i16 = 200;
+        const DELTA_MARGIN: i16 = 300;
         let has_non_pawn = self.chess_board.has_non_pawn_material_for_active_side();
 
         for i in 0..gen_moves.len() {

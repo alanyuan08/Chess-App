@@ -40,6 +40,19 @@ pub const WHITE_QUEENSIDE: u8 = 0b0010; // 2
 pub const BLACK_KINGSIDE: u8 = 0b0100; // 4
 pub const BLACK_QUEENSIDE: u8 = 0b1000; // 8
 
+// Compile-time 65-byte mask table: 0xFF everywhere (including index 64 for NULL_MOVE)
+// except King/Rook start squares
+const CASTLING_SPOILERS: [u8; 65] = {
+    let mut table = [0xFF; 65];
+    table[4]  &= !(WHITE_KINGSIDE | WHITE_QUEENSIDE); // e1
+    table[60] &= !(BLACK_KINGSIDE | BLACK_QUEENSIDE); // e8
+    table[7]  &= !WHITE_KINGSIDE;                     // h1
+    table[0]  &= !WHITE_QUEENSIDE;                    // a1
+    table[63] &= !BLACK_KINGSIDE;                     // h8
+    table[56] &= !BLACK_QUEENSIDE;                    // a8
+    table
+};
+
 impl ChessBoard {
     // A constructor-like associated function
     // [0] - White / [1] - Black
@@ -240,9 +253,12 @@ impl ChessBoard {
             hash ^= ZOBRIST.pieces[piece_idx][index];
         }
 
-        hash ^= ZOBRIST.side_to_move[active_player_zobrist(self.active_player)]
-              ^ ZOBRIST.castling[self.castling_rights as usize]
-              ^ ZOBRIST.en_passant[en_passant_zobrist(self.en_passant)];
+        if self.active_player == Side::BLACK {
+            hash ^= ZOBRIST.side_to_move;
+        }
+
+        hash ^= ZOBRIST.castling[self.castling_rights as usize]
+              ^ ZOBRIST.en_passant[self.en_passant as usize];
 
         hash
     }
@@ -353,7 +369,7 @@ impl ChessBoard {
 
         attacks
     }
-
+    
     // Check if current player can capture opponent King
     pub fn is_previous_player_king_in_check(&mut self) -> bool {
         let _curr_attack_targets = self.compute_attack_targets(self.active_player);
@@ -548,13 +564,6 @@ impl ChessBoard {
         self.occupied ^= sq_bb;
     }
 
-    // Used Prior / After Execute Move/ Undo
-    fn zobrist_xor(&mut self) {
-        self.zobrist_hash ^= ZOBRIST.side_to_move[active_player_zobrist(self.active_player)]
-                           ^ ZOBRIST.en_passant[en_passant_zobrist(self.en_passant)]
-                           ^ ZOBRIST.castling[self.castling_rights as usize];
-    }
-
     fn get_normalized_king_state(king_sq: u8, is_black: bool) -> (u8, bool) {
         // 1. If it's a black king, swap it to a white "side to move" king via vertical flip
         let k_sq = if is_black { king_sq ^ 56 } else { king_sq };
@@ -581,32 +590,28 @@ impl ChessBoard {
     }
 
     pub fn execute_move(&mut self, move_command: ForwardMove) -> BoardPiece {
-        // XOR the current State for Castle, En Passant and Side to Move
-        self.zobrist_xor();
-
-        // Remove the Capture Square
-        let remove_piece = self.mailbox[move_command.capture_sq as usize];
+        let prev_en_passant = self.en_passant;
 
         // Clear the Previous En Passant
         self.en_passant = 64;
 
-        // Update Castling
-        match move_command.start_sq {
-            4  => self.castling_rights &= !(WHITE_KINGSIDE | WHITE_QUEENSIDE),
-            60 => self.castling_rights &= !(BLACK_KINGSIDE | BLACK_QUEENSIDE),
-            7  => self.castling_rights &= !WHITE_KINGSIDE,
-            0  => self.castling_rights &= !WHITE_QUEENSIDE,
-            63 => self.castling_rights &= !BLACK_KINGSIDE,
-            56 => self.castling_rights &= !BLACK_QUEENSIDE,
-            _ => {}
+        // Fast early-return for Null Move (avoids corrupting castling_rights via start_sq=0)
+        if move_command.move_type == MoveFlag::NULL {
+            self.active_player = self.opponent_player();
+            self.zobrist_hash ^= ZOBRIST.en_passant[prev_en_passant as usize]
+                ^ ZOBRIST.side_to_move;
+                
+            return BoardPiece::NONE;
         }
-        match move_command.end_sq {
-            7  => self.castling_rights &= !WHITE_KINGSIDE,
-            0  => self.castling_rights &= !WHITE_QUEENSIDE,
-            63 => self.castling_rights &= !BLACK_KINGSIDE,
-            56 => self.castling_rights &= !BLACK_QUEENSIDE,
-            _ => {}
-        }
+
+        let prev_castling = self.castling_rights;
+
+        // Remove the Capture Square
+        let remove_piece = self.mailbox[move_command.capture_sq as usize];
+
+        // Branchless Castling Rights Update (two L1 byte lookups, zero jump tables)
+        self.castling_rights &= CASTLING_SPOILERS[move_command.start_sq as usize]
+            & CASTLING_SPOILERS[move_command.end_sq as usize];
 
         match move_command.move_type {
             MoveFlag::MOVE => {
@@ -683,7 +688,9 @@ impl ChessBoard {
             MoveFlag::PROMOTIONQUEEN | MoveFlag::PROMOTIONROOK |
             MoveFlag::PROMOTIONBISHOP | MoveFlag::PROMOTIONKNIGHT => {
                 self._remove_piece(move_command.start_sq as usize);
-                self._remove_piece(move_command.capture_sq as usize);
+                if remove_piece != BoardPiece::NONE {
+                    self._remove_piece(move_command.capture_sq as usize);
+                }
 
                 match self.active_player {
                     Side::WHITE => {
@@ -708,86 +715,114 @@ impl ChessBoard {
 
         self.active_player = self.opponent_player();
 
-        // XOR in current state for Castle, En Passant and Side to Move
-        self.zobrist_xor();
+        // Completely branchless Zobrist update for Castling, En Passant, and Side to Move
+        self.zobrist_hash ^= ZOBRIST.castling[prev_castling as usize]
+            ^ ZOBRIST.castling[self.castling_rights as usize]
+            ^ ZOBRIST.en_passant[prev_en_passant as usize]
+            ^ ZOBRIST.en_passant[self.en_passant as usize]
+            ^ ZOBRIST.side_to_move;
 
         remove_piece
     }
 
     // Undo Move
     pub fn unexecute_move(&mut self, undo_move_cmd: UndoMove) {
-        // XOR the current State for Castle, En Passant and Side to Move
-        self.zobrist_xor();
-
         // Swap Active
         self.active_player = self.opponent_player();
         
         // Undo Move
         match undo_move_cmd.move_type {
-            MoveFlag::MOVE | MoveFlag::CAPTURE | MoveFlag::PAWNOPENMOVE | MoveFlag::ENPASSANT => {
-                let undo_command = ForwardMove { 
-                    start_sq: undo_move_cmd.end_sq, 
-                    end_sq: undo_move_cmd.start_sq, 
+            MoveFlag::MOVE | MoveFlag::PAWNOPENMOVE => {
+                let undo_command = ForwardMove {
+                    start_sq: undo_move_cmd.end_sq,
+                    end_sq: undo_move_cmd.start_sq,
                     capture_sq: undo_move_cmd.start_sq,
-                    move_type: MoveFlag::MOVE, 
+                    move_type: MoveFlag::MOVE,
                     pv_score: 0,
                 };
                 self._move_piece(undo_command);
-          
-            },
-            MoveFlag::KINGSIDECASTLE => {
-                match self.active_player {
-                    Side::WHITE => {
-                        let king_move_cmd = ForwardMove { 
-                            start_sq: 6, end_sq: 4, capture_sq: 4, move_type: MoveFlag::MOVE, pv_score: 0
-                        };
-                        self._move_piece(king_move_cmd);
-
-                        let rook_move_cmd = ForwardMove { 
-                            start_sq: 5, end_sq: 7, capture_sq: 7, move_type: MoveFlag::MOVE, pv_score: 0
-                        };
-                        self._move_piece(rook_move_cmd);
-                    },
-                    Side::BLACK => {
-                        let king_move_cmd = ForwardMove { 
-                            start_sq: 62, end_sq: 60, capture_sq: 60, move_type: MoveFlag::MOVE, pv_score: 0
-                        };
-                        self._move_piece(king_move_cmd);
-
-                        let rook_move_cmd = ForwardMove { 
-                            start_sq: 61, end_sq: 63, capture_sq: 63, move_type: MoveFlag::MOVE, pv_score: 0
-                        };
-                        self._move_piece(rook_move_cmd);
-                    },
-                    Side::NONE => {},
+            }
+            MoveFlag::CAPTURE | MoveFlag::ENPASSANT => {
+                let undo_command = ForwardMove {
+                    start_sq: undo_move_cmd.end_sq,
+                    end_sq: undo_move_cmd.start_sq,
+                    capture_sq: undo_move_cmd.start_sq,
+                    move_type: MoveFlag::MOVE,
+                    pv_score: 0,
+                };
+                self._move_piece(undo_command);
+                // Guaranteed non-empty capture: zero `if` check needed
+                self._place_piece(undo_move_cmd.capture_sq as usize, undo_move_cmd.captured_piece);
+            }
+            MoveFlag::KINGSIDECASTLE => match self.active_player {
+                Side::WHITE => {
+                    self._move_piece(ForwardMove {
+                        start_sq: 6,
+                        end_sq: 4,
+                        capture_sq: 4,
+                        move_type: MoveFlag::MOVE,
+                        pv_score: 0,
+                    });
+                    self._move_piece(ForwardMove {
+                        start_sq: 5,
+                        end_sq: 7,
+                        capture_sq: 7,
+                        move_type: MoveFlag::MOVE,
+                        pv_score: 0,
+                    });
                 }
-            },
-            MoveFlag::QUEENSIDECASTLE => {
-                match self.active_player {
-                    Side::WHITE => {
-                        let king_move_cmd = ForwardMove { 
-                            start_sq: 2, end_sq: 4, capture_sq: 4, move_type: MoveFlag::MOVE, pv_score: 0
-                        };
-                        self._move_piece(king_move_cmd);
-
-                        let rook_move_cmd = ForwardMove { 
-                            start_sq: 3, end_sq: 0, capture_sq: 0, move_type: MoveFlag::MOVE, pv_score: 0
-                        };
-                        self._move_piece(rook_move_cmd);
-                    },
-                    Side::BLACK => {
-                        let king_move_cmd = ForwardMove { 
-                            start_sq: 58, end_sq: 60, capture_sq: 60, move_type: MoveFlag::MOVE, pv_score: 0
-                        };
-                        self._move_piece(king_move_cmd);
-
-                        let rook_move_cmd = ForwardMove { 
-                            start_sq: 59, end_sq: 56, capture_sq: 56, move_type: MoveFlag::MOVE, pv_score: 0
-                        };
-                        self._move_piece(rook_move_cmd);
-                    },
-                    Side::NONE => {},
+                Side::BLACK => {
+                    self._move_piece(ForwardMove {
+                        start_sq: 62,
+                        end_sq: 60,
+                        capture_sq: 60,
+                        move_type: MoveFlag::MOVE,
+                        pv_score: 0,
+                    });
+                    self._move_piece(ForwardMove {
+                        start_sq: 61,
+                        end_sq: 63,
+                        capture_sq: 63,
+                        move_type: MoveFlag::MOVE,
+                        pv_score: 0,
+                    });
                 }
+                Side::NONE => {}
+            },
+            MoveFlag::QUEENSIDECASTLE => match self.active_player {
+                Side::WHITE => {
+                    self._move_piece(ForwardMove {
+                        start_sq: 2,
+                        end_sq: 4,
+                        capture_sq: 4,
+                        move_type: MoveFlag::MOVE,
+                        pv_score: 0,
+                    });
+                    self._move_piece(ForwardMove {
+                        start_sq: 3,
+                        end_sq: 0,
+                        capture_sq: 0,
+                        move_type: MoveFlag::MOVE,
+                        pv_score: 0,
+                    });
+                }
+                Side::BLACK => {
+                    self._move_piece(ForwardMove {
+                        start_sq: 58,
+                        end_sq: 60,
+                        capture_sq: 60,
+                        move_type: MoveFlag::MOVE,
+                        pv_score: 0,
+                    });
+                    self._move_piece(ForwardMove {
+                        start_sq: 59,
+                        end_sq: 56,
+                        capture_sq: 56,
+                        move_type: MoveFlag::MOVE,
+                        pv_score: 0,
+                    });
+                }
+                Side::NONE => {}
             },
             MoveFlag::PROMOTIONQUEEN | MoveFlag::PROMOTIONROOK | 
             MoveFlag::PROMOTIONBISHOP | MoveFlag::PROMOTIONKNIGHT => {
@@ -802,19 +837,21 @@ impl ChessBoard {
                     },
                     Side::NONE => {},
                 }
+
+                // Only promotions check whether a piece was captured simultaneously
+                if undo_move_cmd.captured_piece != BoardPiece::NONE {
+                    self._place_piece(undo_move_cmd.capture_sq as usize, undo_move_cmd.captured_piece);
+                }
             },
             MoveFlag::NULL => {},
         }
-
-        // Restore Captured Piece
-        self._place_piece(undo_move_cmd.capture_sq as usize, undo_move_cmd.captured_piece);
 
         // Restore En Passant
         self.en_passant = undo_move_cmd.prev_en_passant;
         self.castling_rights = undo_move_cmd.prev_castle_rights;
 
-        // XOR in current state for Castle, En Passant and Side to Move
-        self.zobrist_xor();
+        // Restore exact Zobrist hash directly (zero Zobrist table lookups on undo)
+        self.zobrist_hash = undo_move_cmd.prev_zobrist_hash;
     }
 
     pub fn null_move_accumulator(&mut self, accumulators: &mut AccumulatorHistory) {
@@ -1156,14 +1193,6 @@ impl ChessBoard {
         exec_captured
     }
 
-    pub fn unmake_move(&mut self) {
-        // Safe development check: verifies we never unroll past the root.
-        // It disappears completely in --release mode, leaving zero runtime overhead.
-        debug_assert!(self.ply > 0, "Catastrophic: Attempted to unmake_move at root ply 0!");
-
-        self.ply -= 1;
-    }
-
     pub fn has_non_pawn_material_for_active_side(&self) -> bool {
         let side = self.active_player as usize;
         (self.knights[side] | self.bishops[side] | self.rooks[side] | self.queens[side]) != 0
@@ -1172,6 +1201,10 @@ impl ChessBoard {
     pub fn increment_ply(&mut self) {
         self.ply += 1;
     }
+
+    pub fn decrement_ply(&mut self) {
+        self.ply -= 1;
+    }    
 
     /// Pulls the least valuable piece out of the attacker pool for `stm` (0 = White, 1 = Black).
     /// Lightweight version for move ordering: skips pin masks and king check-legality simulations.

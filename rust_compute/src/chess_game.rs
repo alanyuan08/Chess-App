@@ -20,7 +20,7 @@ pub const MAX_DEPTH: i8 = 63;
 // termination signal to the other threads.
 
 // The other threads the single every 2048 executions
-pub const MAX_Q_PLY: i16 = 16;
+pub const MAX_Q_PLY: i16 = 24;
 
 pub const INFINITY: i16 = 32000;
 pub const MATE_VALUE: i16 = 30000;

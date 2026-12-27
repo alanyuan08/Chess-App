@@ -55,8 +55,10 @@ impl PartialEq for ForwardMove {
 impl Eq for ForwardMove {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C)] // Exact 7 bytes (register-sized!)
+#[repr(C)] // Exact 16 bytes (register-sized!)
 pub struct UndoMove {
+    pub prev_zobrist_hash: u64,
+    
     pub start_sq: u8,
     pub end_sq: u8,
 
@@ -70,6 +72,7 @@ pub struct UndoMove {
 
 impl UndoMove {
     pub const NULL_UNDO_MOVE: Self = UndoMove {
+        prev_zobrist_hash: 0,
         start_sq: 0,
         end_sq: 0,
         capture_sq: 0,
