@@ -731,7 +731,7 @@ impl ChessBoard {
         self.active_player = self.opponent_player();
         
         // Undo Move
-        match undo_move_cmd.move_type {
+        match undo_move_cmd.move_type() {
             MoveFlag::MOVE | MoveFlag::PAWNOPENMOVE => {
                 let undo_command = ForwardMove {
                     start_sq: undo_move_cmd.end_sq,
@@ -752,7 +752,10 @@ impl ChessBoard {
                 };
                 self._move_piece(undo_command);
                 // Guaranteed non-empty capture: zero `if` check needed
-                self._place_piece(undo_move_cmd.capture_sq as usize, undo_move_cmd.captured_piece);
+                self._place_piece(
+                    undo_move_cmd.capture_sq as usize, 
+                    undo_move_cmd.captured_piece(),
+                );
             }
             MoveFlag::KINGSIDECASTLE => match self.active_player {
                 Side::WHITE => {
@@ -838,9 +841,9 @@ impl ChessBoard {
                     Side::NONE => {},
                 }
 
-                // Only promotions check whether a piece was captured simultaneously
-                if undo_move_cmd.captured_piece != BoardPiece::NONE {
-                    self._place_piece(undo_move_cmd.capture_sq as usize, undo_move_cmd.captured_piece);
+                let captured = undo_move_cmd.captured_piece();
+                if captured != BoardPiece::NONE {
+                    self._place_piece(undo_move_cmd.capture_sq as usize, captured);
                 }
             },
             MoveFlag::NULL => {},
@@ -852,18 +855,6 @@ impl ChessBoard {
 
         // Restore exact Zobrist hash directly (zero Zobrist table lookups on undo)
         self.zobrist_hash = undo_move_cmd.prev_zobrist_hash;
-    }
-
-    pub fn null_move_accumulator(&mut self, accumulators: &mut AccumulatorHistory) {
-        let curr_ply = self.ply;
-        let prev_ply = curr_ply - 1; 
-
-        let (left, right) = accumulators.moves.split_at_mut(curr_ply);
-        let prev_frame = &left[prev_ply];
-        let curr_frame = &mut right[0];
-
-        curr_frame.white.copy_from_slice(&prev_frame.white);
-        curr_frame.black.copy_from_slice(&prev_frame.black);
     }
 
     // Create from Scratch
@@ -979,12 +970,37 @@ impl ChessBoard {
         &mut self, 
         accumulators: &mut AccumulatorHistory, 
         buffer: &mut NnueInferenceBuffer,
-        is_dirty: &mut bool
+        history: &mut [UndoMove],
     ) -> i16 {
-        // --- LAZY REFRESH: Only rebuild from scratch if an ancestor crossed a king bucket ---
-        if *is_dirty {
-            self.create_accumulator_from_scratch(accumulators);
-            *is_dirty = false;
+        let ply = self.ply;
+
+        // --- TRUE LAZY BACKFILL: Materialize accumulator only when evaluate() is actually called ---
+        if ply > 0 && !history[ply - 1].is_acc_computed() {
+            // 1. Walk backward to find the nearest computed ancestor or a full-refresh boundary
+            let mut curr = ply - 1;
+            while curr > 0
+                && !history[curr - 1].is_acc_computed()
+                && !history[curr].needs_acc_refresh()
+            {
+                curr -= 1;
+            }
+
+            if history[curr].needs_acc_refresh() {
+                // A king crossed a bucket somewhere along this branch: full refresh directly into `ply`
+                self.create_accumulator_from_scratch(accumulators);
+                history[ply - 1].acc_state = AccState::Computed;
+            } else {
+                // 2. Step forward from `curr..ply`, applying pending incremental deltas
+                for step in curr..ply {
+                    let undo = history[step];
+                    if undo.move_type() == MoveFlag::NULL {
+                        accumulators.moves[step + 1] = accumulators.moves[step];
+                    } else {
+                        self.apply_incremental_delta(accumulators, step, undo);
+                    }
+                    history[step].acc_state = AccState::Computed;
+                }
+            }
         }
 
         // --- PERSPECTIVE ROUTING ---
@@ -1050,23 +1066,23 @@ impl ChessBoard {
     }
 
     // Progresses the network forward incrementally during move making
-    pub fn make_move_with_accumulator(
-        &mut self,
-        mv: ForwardMove,
-        prev_castle_rights: u8,
+    pub fn apply_incremental_delta(
+        &self,
         accumulators: &mut AccumulatorHistory,
-    ) -> BoardPiece {
-        let move_piece = self.mailbox[mv.start_sq as usize];
-
-        let curr_ply = self.ply;
-        let prev_ply = curr_ply - 1;
-
-        let w_king_sq = self.kings[Side::WHITE as usize].trailing_zeros() as u8;
-        let b_king_sq = self.kings[Side::BLACK as usize].trailing_zeros() as u8;
+        step: usize,
+        undo: UndoMove,
+    ) {
+        let move_piece = undo.moved_piece;
+        let move_type = undo.move_type();
+        let captured_piece = undo.captured_piece();
         let moving_side = piece_player(move_piece);
 
+        // King squares are guaranteed unchanged along any non-refresh `Dirty` chain
+        let w_king_sq = self.kings[Side::WHITE as usize].trailing_zeros() as u8;
+        let b_king_sq = self.kings[Side::BLACK as usize].trailing_zeros() as u8;
+
         // 1. Resolve target piece (handles promotions)
-        let added_piece = match mv.move_type {
+        let added_piece = match move_type {
             MoveFlag::PROMOTIONQUEEN  => [BoardPiece::WQUEEN,  BoardPiece::BQUEEN][moving_side],
             MoveFlag::PROMOTIONROOK   => [BoardPiece::WROOK,   BoardPiece::BROOK][moving_side],
             MoveFlag::PROMOTIONBISHOP => [BoardPiece::WBISHOP, BoardPiece::BBISHOP][moving_side],
@@ -1074,16 +1090,9 @@ impl ChessBoard {
             _ => move_piece,
         };
 
-        // 2. Capture pre-move target piece before execute_move mutates the mailbox
-        let captured_sq = mv.capture_sq;
-        let captured_piece = self.mailbox[captured_sq as usize];
-
-        // 3. Execute move so self.castle_rights() is updated by the board's single source of truth
-        let exec_captured = self.execute_move(mv);
-
-        // 4. Split accumulator history into read-only parent and mutable child frame
-        let (left, right) = accumulators.moves.split_at_mut(curr_ply);
-        let prev_acc = &left[prev_ply];
+        // 2. Split accumulator history into read-only parent (step) and mutable child (step + 1)
+        let (left, right) = accumulators.moves.split_at_mut(step + 1);
+        let prev_acc = &left[step];
         let curr_acc = &mut right[0];
 
         let curr_white = &mut curr_acc.white;
@@ -1093,16 +1102,15 @@ impl ChessBoard {
 
         let weights = &self.nnue_network.l1_weights;
 
-        // 5. Fused Copy + Moving Piece + Capture Delta (Single Pass per Perspective)
-        // Note: In HalfKA, a perspective excludes its own King piece feature.
+        // 3. Fused Copy + Moving Piece + Capture Delta (Single Pass per Perspective)
         if move_piece == BoardPiece::WKING {
             curr_white.copy_from_slice(prev_white);
         } else {
-            let w_rem = &weights[get_feature_index(w_king_sq, move_piece, mv.start_sq, false)];
-            let w_add = &weights[get_feature_index(w_king_sq, added_piece, mv.end_sq, false)];
+            let w_rem = &weights[get_feature_index(w_king_sq, move_piece, undo.start_sq, false)];
+            let w_add = &weights[get_feature_index(w_king_sq, added_piece, undo.end_sq, false)];
 
             if captured_piece != BoardPiece::NONE {
-                let w_cap = &weights[get_feature_index(w_king_sq, captured_piece, captured_sq, false)];
+                let w_cap = &weights[get_feature_index(w_king_sq, captured_piece, undo.capture_sq, false)];
                 for i in 0..256 {
                     curr_white[i] = prev_white[i]
                         .wrapping_add(w_add[i])
@@ -1119,11 +1127,11 @@ impl ChessBoard {
         if move_piece == BoardPiece::BKING {
             curr_black.copy_from_slice(prev_black);
         } else {
-            let b_rem = &weights[get_feature_index(b_king_sq, move_piece, mv.start_sq, true)];
-            let b_add = &weights[get_feature_index(b_king_sq, added_piece, mv.end_sq, true)];
+            let b_rem = &weights[get_feature_index(b_king_sq, move_piece, undo.start_sq, true)];
+            let b_add = &weights[get_feature_index(b_king_sq, added_piece, undo.end_sq, true)];
 
             if captured_piece != BoardPiece::NONE {
-                let b_cap = &weights[get_feature_index(b_king_sq, captured_piece, captured_sq, true)];
+                let b_cap = &weights[get_feature_index(b_king_sq, captured_piece, undo.capture_sq, true)];
                 for i in 0..256 {
                     curr_black[i] = prev_black[i]
                         .wrapping_add(b_add[i])
@@ -1137,13 +1145,13 @@ impl ChessBoard {
             }
         }
 
-        // 6. Castling Rook Delta (in case castling stays within the same king bucket)
-        if mv.move_type == MoveFlag::KINGSIDECASTLE || mv.move_type == MoveFlag::QUEENSIDECASTLE {
-            let (rook_piece, rook_from, rook_to) = match (moving_side, mv.move_type) {
-                (0, MoveFlag::KINGSIDECASTLE)  => (BoardPiece::WROOK, mv.start_sq + 3, mv.start_sq + 1),
-                (0, MoveFlag::QUEENSIDECASTLE) => (BoardPiece::WROOK, mv.start_sq - 4, mv.start_sq - 1),
-                (1, MoveFlag::KINGSIDECASTLE)  => (BoardPiece::BROOK, mv.start_sq + 3, mv.start_sq + 1),
-                (1, MoveFlag::QUEENSIDECASTLE) => (BoardPiece::BROOK, mv.start_sq - 4, mv.start_sq - 1),
+        // 4. Castling Rook Delta (if castling stays within the same king bucket)
+        if move_type == MoveFlag::KINGSIDECASTLE || move_type == MoveFlag::QUEENSIDECASTLE {
+            let (rook_piece, rook_from, rook_to) = match (moving_side, move_type) {
+                (0, MoveFlag::KINGSIDECASTLE)  => (BoardPiece::WROOK, undo.start_sq + 3, undo.start_sq + 1),
+                (0, MoveFlag::QUEENSIDECASTLE) => (BoardPiece::WROOK, undo.start_sq - 4, undo.start_sq - 1),
+                (1, MoveFlag::KINGSIDECASTLE)  => (BoardPiece::BROOK, undo.start_sq + 3, undo.start_sq + 1),
+                (1, MoveFlag::QUEENSIDECASTLE) => (BoardPiece::BROOK, undo.start_sq - 4, undo.start_sq - 1),
                 _ => unreachable!(),
             };
 
@@ -1158,13 +1166,16 @@ impl ChessBoard {
             }
         }
 
-        // 7. Subtract lost castling-right features (with horizontal mirroring & Us/Them swap)
-        let raw_lost = (prev_castle_rights & !self.castle_rights()) & 0x0F;
+        // 5. Subtract lost castling-right features (recomputed deterministically from UndoMove)
+        let post_castle_rights = undo.prev_castle_rights
+            & CASTLING_SPOILERS[undo.start_sq as usize]
+            & CASTLING_SPOILERS[undo.end_sq as usize];
+        let raw_lost = (undo.prev_castle_rights & !post_castle_rights) & 0x0F;
+
         if raw_lost != 0 {
             let mirror_w = ((w_king_sq & 7) >= 4) as u8;
             let mirror_b = (((b_king_sq ^ 56) & 7) >= 4) as u8;
 
-            // Swaps BOTH bit 0<->1 (own K/Q) AND bit 2<->3 (enemy K/Q) when mirror == 1
             let swap_kq = |rights: u8, mirror: u8| -> u8 {
                 let diff = ((rights ^ (rights >> 1)) & 0b0101) * mirror;
                 rights ^ (diff | (diff << 1))
@@ -1189,8 +1200,6 @@ impl ChessBoard {
                 b_lost &= b_lost - 1;
             }
         }
-
-        exec_captured
     }
 
     pub fn has_non_pawn_material_for_active_side(&self) -> bool {

@@ -45,7 +45,6 @@ pub struct SearchWorker  {
 
     thread_buffer: NnueInferenceBuffer,
     board_accumulator: AccumulatorHistory,
-    acc_dirty: [bool; MAX_MOVES_ALLOCATION],
     
     previous_score: i16,
     stop_signal: Arc<AtomicBool>,
@@ -89,8 +88,7 @@ impl SearchWorker {
 
             thread_buffer: NnueInferenceBuffer::default(),
             board_accumulator,
-            acc_dirty: [false; MAX_MOVES_ALLOCATION],
-
+ 
             previous_score: 0,
             stop_signal,
             age: 0,
@@ -100,7 +98,6 @@ impl SearchWorker {
     pub fn reset_board(&mut self, fen: &str) {
         self.history_index = 0;
         self.position_stack_len = 0;
-        self.acc_dirty = [false; MAX_MOVES_ALLOCATION];
         let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
     }
 
@@ -450,42 +447,48 @@ impl SearchWorker {
 
         self.chess_board.increment_ply();
 
-        let mut captured_piece = BoardPiece::NONE;
         let move_type = forward_move.move_type;
-        let mut child_dirty = self.acc_dirty[parent_ply];
 
-        if move_type == MoveFlag::NULL {
-            self.chess_board.execute_move(forward_move);
-            if !child_dirty {
-                self.chess_board.null_move_accumulator(&mut self.board_accumulator);
-            }
-            self.push_null_position();
+        // 1. Grab moved_piece BEFORE execute_move clears start_sq!
+        let moved_piece = if move_type == MoveFlag::NULL {
+            BoardPiece::NONE
         } else {
-            if child_dirty || self.chess_board.does_move_cross_king_bucket(forward_move) {
-                captured_piece = self.chess_board.execute_move(forward_move);
-                child_dirty = true;
-            } else {
-                captured_piece = self.chess_board.make_move_with_accumulator(
-                    forward_move,
-                    prev_castle_rights,
-                    &mut self.board_accumulator,
-                );
-            }
-            self.push_position();
-        }
+            self.chess_board.mailbox[forward_move.start_sq as usize]
+        };
 
-        self.history[parent_ply] = UndoMove {
+        // 2. Check king bucket crossing BEFORE execute_move (or adjust if your helper expects post-move state)
+        let parent_needs_refresh = parent_ply > 0 && self.history[parent_ply - 1].needs_acc_refresh();
+        let child_needs_refresh = if move_type == MoveFlag::NULL {
+            self.push_null_position();
+            parent_needs_refresh
+        } else {
+            self.push_position();
+            parent_needs_refresh || self.chess_board.does_move_cross_king_bucket(forward_move)
+        };
+
+        // 3. Execute the move on the board
+        let captured_piece = self.chess_board.execute_move(forward_move);
+
+        // 4. Construct the packed 16-byte UndoMove with AccState
+        let acc_state = if child_needs_refresh {
+            AccState::NeedsRefresh
+        } else {
+            AccState::Dirty
+        };
+
+        self.history[parent_ply] = UndoMove::new(
             prev_zobrist_hash,
-            start_sq: forward_move.start_sq,
-            end_sq: forward_move.end_sq,
-            capture_sq: forward_move.capture_sq,
+            forward_move.start_sq,
+            forward_move.end_sq,
+            forward_move.capture_sq,
             prev_castle_rights,
             prev_en_passant,
             move_type,
             captured_piece,
-        };
+            moved_piece,
+            acc_state,
+        );
 
-        self.acc_dirty[child_ply] = child_dirty;
         self.history_index = child_ply;
     }
 
@@ -557,7 +560,7 @@ impl SearchWorker {
         self.chess_board.evaluate(
             &mut self.board_accumulator,
             &mut self.thread_buffer,
-            &mut self.acc_dirty[self.history_index],
+            &mut self.history,
         )
     }
 

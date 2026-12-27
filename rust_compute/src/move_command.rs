@@ -54,11 +54,32 @@ impl PartialEq for ForwardMove {
 
 impl Eq for ForwardMove {}
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AccState {
+    Dirty = 0,        // Needs incremental update from parent
+    Computed = 1,     // Accumulator at this ply is valid and ready
+    NeedsRefresh = 2, // King crossed a bucket; must full-refresh instead of incremental
+}
+
+impl AccState {
+    pub const fn is_computed(self) -> bool {
+        matches!(self, AccState::Computed)
+    }
+
+    pub const fn needs_refresh(self) -> bool {
+        matches!(self, AccState::NeedsRefresh)
+    }
+
+    pub const fn is_dirty(self) -> bool {
+        matches!(self, AccState::Dirty)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)] // Exact 16 bytes (register-sized!)
 pub struct UndoMove {
     pub prev_zobrist_hash: u64,
-    
     pub start_sq: u8,
     pub end_sq: u8,
 
@@ -66,8 +87,9 @@ pub struct UndoMove {
     pub prev_castle_rights: u8,
     pub prev_en_passant: u8,
 
-    pub move_type: MoveFlag,
-    pub captured_piece: BoardPiece,
+    pub packed_move_cap: u8, 
+    pub moved_piece: BoardPiece, 
+    pub acc_state: AccState,
 }
 
 impl UndoMove {
@@ -75,12 +97,58 @@ impl UndoMove {
         prev_zobrist_hash: 0,
         start_sq: 0,
         end_sq: 0,
+
         capture_sq: 0,
         prev_castle_rights: 0,
-        prev_en_passant: 64, 
-        move_type: MoveFlag::NULL,
-        captured_piece: BoardPiece::NONE,
+        prev_en_passant: 64,
+        
+        packed_move_cap: (MoveFlag::NULL as u8) | ((BoardPiece::NONE as u8) << 4),
+        moved_piece: BoardPiece::NONE,
+        acc_state: AccState::Dirty,
     };
+
+    pub const fn new(
+        prev_zobrist_hash: u64,
+        start_sq: u8,
+        end_sq: u8,
+        capture_sq: u8,
+        prev_castle_rights: u8,
+        prev_en_passant: u8,
+        move_type: MoveFlag,
+        captured_piece: BoardPiece,
+        moved_piece: BoardPiece,
+        acc_state: AccState,
+    ) -> Self {
+        Self {
+            prev_zobrist_hash,
+            start_sq,
+            end_sq,
+            capture_sq,
+            prev_castle_rights,
+            prev_en_passant,
+            packed_move_cap: (move_type as u8 & 0x0F) | ((captured_piece as u8) << 4),
+            moved_piece,
+            acc_state,
+        }
+    }
+
+    pub fn move_type(&self) -> MoveFlag {
+        // Safe because low 4 bits were constructed directly from a valid MoveFlag (0..=15)
+        unsafe { std::mem::transmute(self.packed_move_cap & 0x0F) }
+    }
+
+    pub fn captured_piece(&self) -> BoardPiece {
+        // Safe because high 4 bits were constructed directly from a valid BoardPiece (0..=12)
+        unsafe { std::mem::transmute(self.packed_move_cap >> 4) }
+    }
+
+    pub const fn is_acc_computed(&self) -> bool {
+        self.acc_state.is_computed()
+    }
+
+    pub const fn needs_acc_refresh(&self) -> bool {
+        self.acc_state.needs_refresh()
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
