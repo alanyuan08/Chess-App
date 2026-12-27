@@ -120,7 +120,7 @@ impl ChessBoard {
             self.occupied |= self.all_pieces[color];
 
             // 5. Compute Zobrist
-            self.zobrist_hash = self.compute_init_zobrist();
+            self.zobrist_hash = self.compute_zobrist_from_scratch();
         }
 
         // Init Accumulator
@@ -226,7 +226,7 @@ impl ChessBoard {
         }
 
         // 6. Recompute Zobrist & NNUE accumulator from scratch
-        self.zobrist_hash = self.compute_init_zobrist();
+        self.zobrist_hash = self.compute_zobrist_from_scratch();
         self.create_accumulator_from_scratch(accumulators);
 
         Ok(())
@@ -244,7 +244,7 @@ impl ChessBoard {
     }
 
     // Compute Init Zobritist
-    pub fn compute_init_zobrist(&self) -> u64 {
+    pub fn compute_zobrist_from_scratch(&self) -> u64 {
         let mut hash = 0u64;
 
         // If piece_idx is 'Empty' (0), ZOBRIST.pieces[0][index] is 0, so XOR is a no-op.
@@ -323,7 +323,7 @@ impl ChessBoard {
         self.mailbox[target as usize]
     }
 
-    // Used to Calculate Castling / King Safety
+    // Used to Calculate Castling 
     pub fn compute_attack_targets(&self, attacking_side: Side) -> u64 {
         let mut attacks = 0u64;
         let index = self.player_index(attacking_side);
@@ -370,20 +370,52 @@ impl ChessBoard {
         attacks
     }
     
-    // Check if current player can capture opponent King
-    pub fn is_previous_player_king_in_check(&mut self) -> bool {
-        let _curr_attack_targets = self.compute_attack_targets(self.active_player);
+    // Used for King Safety 
+    pub fn is_square_attacked(&self, sq: usize, attacking_side: Side) -> bool {
+        let attacker_idx = self.player_index(attacking_side);
+        let defender_idx = 1 - attacker_idx;
+        let occ = self.occupied;
 
+        // 1. Pawns, Knights, Kings (1-cycle L1 bitboard masks, zero shifts or branches)
+        if (PAWN_ATTACKS[defender_idx][sq] & self.pawns[attacker_idx]) != 0 {
+            return true;
+        }
+            
+        // 2. Knights & Kings (1-cycle L1 bitboard masks)
+        if (KNIGHT_ATTACKS[sq] & self.knights[attacker_idx]) != 0 {
+            return true;
+        }
+        if (KING_ATTACKS[sq] & self.kings[attacker_idx]) != 0 {
+            return true;
+        }
+
+        // 3. Diagonal Sliders (Bishops & Queens)
+        let bishops_queens = self.bishops[attacker_idx] | self.queens[attacker_idx];
+        if bishops_queens != 0 && (bishop_attack_paths(sq as u8, occ) & bishops_queens) != 0 {
+            return true;
+        }
+
+        // 4. Orthogonal Sliders (Rooks & Queens)
+        let rooks_queens = self.rooks[attacker_idx] | self.queens[attacker_idx];
+        if rooks_queens != 0 && (rook_attack_paths(sq as u8, occ) & rooks_queens) != 0 {
+            return true;
+        }
+
+        false
+    }
+
+    // Check if current player can capture opponent King
+    pub fn is_previous_player_king_in_check(&self) -> bool {
         let opponent_index = self.player_index(self.opponent_player());
-        (self.kings[opponent_index] & _curr_attack_targets) != 0
+        let opponent_king_sq = self.kings[opponent_index].trailing_zeros() as usize;
+        self.is_square_attacked(opponent_king_sq, self.active_player)
     }
 
     // Check if current board is in check
-    pub fn is_in_check(&mut self) -> bool {
-        let _curr_opp_attack_targets = self.compute_attack_targets(self.opponent_player());
-
+    pub fn is_in_check(&self) -> bool {
         let current_player_index = self.player_index(self.active_player);
-        (self.kings[current_player_index] & _curr_opp_attack_targets) != 0
+        let current_king_sq = self.kings[current_player_index].trailing_zeros() as usize;
+        self.is_square_attacked(current_king_sq, self.opponent_player())
     }
 
     // Generate Pseudo-Moves - Only Validate King Safety for Castle / King Movement
@@ -421,49 +453,50 @@ impl ChessBoard {
             Side::NONE => {}
         }
 
-        let has_valid_tt = (tt_move.move_type != MoveFlag::NULL) as i16;
-        // PV is valid only if it's not a NULL move and not identical to the higher-priority TT move
-        let has_valid_pv = (pv_move_hint.move_type != MoveFlag::NULL
-            && (has_valid_tt == 0 || pv_move_hint != tt_move)) as i16;
+        let has_tt = tt_move.move_type != MoveFlag::NULL;
+        let has_pv = pv_move_hint.move_type != MoveFlag::NULL && (!has_tt || pv_move_hint != tt_move);
 
-        // Skip killer lookups completely when only_tactical is true
-        let (has_k0, has_k1, k0, k1) = if !only_tactical {
-            let k0 = killer_move_table[ply_idx as usize][0];
-            let k1 = killer_move_table[ply_idx as usize][1];
+        // 2. Fast path for Quiescence Search (`only_tactical == true`):
+        // No killers and no quiet moves exist in `gen_moves`—only check TT/PV overrides!
+        if only_tactical {
+            if has_tt || has_pv {
+                for m in gen_moves.iter_mut() {
+                    if has_tt && *m == tt_move {
+                        m.pv_score = 32_000;
+                    } else if has_pv && *m == pv_move_hint {
+                        m.pv_score = 28_000;
+                    }
+                }
+            }
+            return;
+        }
 
-            let is_k0_dup = (has_valid_tt != 0 && k0 == tt_move)
-                || (has_valid_pv != 0 && k0 == pv_move_hint);
-            let is_k1_dup = (has_valid_tt != 0 && k1 == tt_move)
-                || (has_valid_pv != 0 && k1 == pv_move_hint);
+        // 3. Main Search Scoring: Resolve unique killers once outside the loop
+        let k0 = killer_move_table[(ply_idx as usize) & 63][0];
+        let k1 = killer_move_table[(ply_idx as usize) & 63][1];
 
-            (
-                (k0.move_type != MoveFlag::NULL && !is_k0_dup) as i16,
-                (k1.move_type != MoveFlag::NULL && !is_k1_dup) as i16,
-                k0,
-                k1,
-            )
-        } else {
-            (0, 0, ForwardMove::NULL_MOVE, ForwardMove::NULL_MOVE)
-        };
+        let has_k0 = k0.move_type != MoveFlag::NULL
+            && (!has_tt || k0 != tt_move)
+            && (!has_pv || k0 != pv_move_hint);
+        let has_k1 = k1.move_type != MoveFlag::NULL
+            && (!has_tt || k1 != tt_move)
+            && (!has_pv || k1 != pv_move_hint)
+            && (!has_k0 || k1 != k0);
 
         let side_history = &butterfly_history[player_index];
 
         for m in gen_moves.iter_mut() {
-            // 1. Evaluate matching properties using strict i16 bitwise mapping
-            let is_tt = has_valid_tt & (*m == tt_move) as i16;
-            let is_pv = (1 - is_tt) * (has_valid_pv & (*m == pv_move_hint) as i16);
-            let is_k0 = (1 - is_tt) * (1 - is_pv) * (has_k0 & (*m == k0) as i16);
-            let is_k1 = (1 - is_tt) * (1 - is_pv) * (1 - is_k0) * (has_k1 & (*m == k1) as i16);
-
-            // 2. Accumulate values over a strict linear i16 equation (TT=32000 > PV=28000 > K0=500 > K1=400)
-            let added_score =
-                (is_tt * 32_000) + (is_pv * 28_000) + (is_k0 * 500) + (is_k1 * 400);
-
-            // 3. Apply combined quiet history (Butterfly + 1-ply + 2-ply) normalized to [-350..=350]
-            let remains_unchanged = 1 - is_tt - is_pv - is_k0 - is_k1;
-            let is_unmatched_quiet = remains_unchanged & (m.is_quiet() as i16);
-
-            let hist_score = if is_unmatched_quiet != 0 {
+            // Priority overrides (TT > PV > Killer 0 > Killer 1)
+            if has_tt && *m == tt_move {
+                m.pv_score = 32_000;
+            } else if has_pv && *m == pv_move_hint {
+                m.pv_score = 28_000;
+            } else if has_k0 && *m == k0 {
+                m.pv_score = 500;
+            } else if has_k1 && *m == k1 {
+                m.pv_score = 400;
+            } else if m.is_quiet() {
+                // Unmatched quiet moves: combine Butterfly + 1-ply + 2-ply history
                 let start_sq = m.start_sq as usize;
                 let end_sq = m.end_sq as usize;
                 let mover = self.mailbox_piece(m.start_sq) as usize;
@@ -472,12 +505,8 @@ impl ChessBoard {
                     + cont_1ply[mover][end_sq] as i32
                     + cont_2ply[mover][end_sq] as i32;
 
-                (total / 3) as i16
-            } else {
-                0
-            };
-
-            m.pv_score = (m.pv_score * remains_unchanged) + added_score + hist_score;
+                m.pv_score = (total >> 2) as i16;
+            }
         }
     }
 
@@ -588,6 +617,7 @@ impl ChessBoard {
             (before != next_bucket) || (after != next_mirror)
         }
     }
+
 
     pub fn execute_move(&mut self, move_command: ForwardMove) -> BoardPiece {
         let prev_en_passant = self.en_passant;
@@ -722,6 +752,13 @@ impl ChessBoard {
             ^ ZOBRIST.en_passant[self.en_passant as usize]
             ^ ZOBRIST.side_to_move;
 
+        debug_assert_eq!(
+            self.zobrist_hash,
+            self.compute_zobrist_from_scratch(),
+            "Zobrist desync after move {:?}!",
+            move_command
+        );
+
         remove_piece
     }
 
@@ -855,6 +892,40 @@ impl ChessBoard {
 
         // Restore exact Zobrist hash directly (zero Zobrist table lookups on undo)
         self.zobrist_hash = undo_move_cmd.prev_zobrist_hash;
+
+        debug_assert_eq!(
+            self.zobrist_hash,
+            self.compute_zobrist_from_scratch(),
+            "Zobrist desync after move {:?}!",
+            undo_move_cmd
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_verify_accumulator(&mut self, accumulators: &mut AccumulatorHistory) {
+        let ply = self.ply;
+
+        // 1. Snapshot the incremental/backfilled white & black accumulators
+        let expected_white = accumulators.moves[ply].white;
+        let expected_black = accumulators.moves[ply].black;
+
+        // 2. Recompute ground-truth accumulator from scratch into `accumulators.moves[ply]`
+        self.create_accumulator_from_scratch(accumulators);
+
+        // 3. Assert bit-exact parity across all 256 neurons for both perspectives
+        debug_assert_eq!(
+            expected_white,
+            accumulators.moves[ply].white,
+            "White NNUE accumulator desynced at ply {}!",
+            ply,
+        );
+
+        debug_assert_eq!(
+            expected_black,
+            accumulators.moves[ply].black,
+            "Black NNUE accumulator desynced at ply {}!",
+            ply,
+        );
     }
 
     // Create from Scratch
@@ -1002,6 +1073,10 @@ impl ChessBoard {
                 }
             }
         }
+
+        // --- DEBUG PARITY CHECK (Erased completely in `--release` builds!) ---
+        #[cfg(debug_assertions)]
+        self.debug_verify_accumulator(accumulators);
 
         // --- PERSPECTIVE ROUTING ---
         let (active_acc, opp_acc) = match self.active_player {

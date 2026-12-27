@@ -13,6 +13,18 @@ const RANK_8: u64 = 0xFF00_0000_0000_0000;
 
 const EN_PASSANT_PV_SCORE: i16 = 10_900;
 
+pub const PAWN_ATTACKS: [[u64; 64]; 2] = {
+    let mut table = [[0u64; 64]; 2];
+    let mut sq = 0;
+    while sq < 64 {
+        let bb = 1u64 << sq;
+        table[0][sq] = ((bb & NOT_A_FILE) << 7) | ((bb & NOT_H_FILE) << 9); // White
+        table[1][sq] = ((bb & NOT_A_FILE) >> 9) | ((bb & NOT_H_FILE) >> 7); // Black
+        sq += 1;
+    }
+    table
+};
+
 // Return Squares that could be attacked / Used for King Safety
 pub fn white_pawn_attacks(white_pawns: u64) -> u64 {
     // Left capture (North-West): shift 7, source pawns cannot be on the A-file

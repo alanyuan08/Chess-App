@@ -186,11 +186,34 @@ impl TranspositionTable {
         }
     }
 
-    pub fn clear(&self) {
-        let ptr = self.buckets.as_ptr() as *mut u8;
-        let total_bytes = self.buckets.len() * std::mem::size_of::<TtBucket>();
+    pub fn prefetch(&self, key: u64) {
+        let bucket_idx = (key as usize) & self.mask;
+        
+        let ptr = self.buckets.as_ptr().wrapping_add(bucket_idx);
+
+        #[cfg(target_arch = "aarch64")]
         unsafe {
-            std::ptr::write_bytes(ptr, 0, total_bytes);
+            core::arch::asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::x86_64::_mm_prefetch(
+                ptr.cast::<i8>(),
+                core::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+    }
+
+    pub fn clear(&self) {
+        for bucket in &self.buckets {
+            for slot in &bucket.slots {
+                slot.store(0, Ordering::Relaxed);
+            }
         }
     }
 

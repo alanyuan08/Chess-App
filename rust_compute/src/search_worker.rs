@@ -412,12 +412,21 @@ impl SearchWorker {
         let current_hash = self.chess_board.zobrist_hash();
         let target_repeats = if ply > 0 { 2 } else { 3 };
         let mut count = 1;
-        let mut i = len - 3;
 
-        while self.traversed_positions[i] != 0 {
-            if self.traversed_positions[i] == current_hash {
+        // Start 4 plies ago (`len - 5`), since 2 plies ago (`len - 3`) can never repeat
+        let mut i = len - 5;
+
+        loop {
+            // Check BOTH `i` and `i + 1` so stepping by 2 never jumps over a `0` sentinel
+            // (e.g., a null move or irreversible reset placed on an odd ply!)
+            let h = self.traversed_positions[i];
+            if h == 0 || self.traversed_positions[i + 1] == 0 {
+                break;
+            }
+
+            if h == current_hash {
                 count += 1;
-                if count == target_repeats {
+                if count >= target_repeats {
                     return true;
                 }
             }
@@ -699,7 +708,7 @@ impl SearchWorker {
             return self.quiescence_search(alpha, beta, ply, 0);
         }
 
-        let is_pv = beta - alpha > 1;
+        let is_pv = (beta as i32) - (alpha as i32) > 1;
         let ply_idx = (ply as usize) & 127;
 
         let static_eval = if king_in_check {
@@ -983,6 +992,7 @@ impl SearchWorker {
             self.move_stack[ply_idx] = (mover, forward_move.end_sq as usize);
 
             self.process_forward_move(forward_move);
+            self.transposition_table.prefetch(self.chess_board.zobrist_hash());
 
             // Pseudo-legal move exposes own king to check: undo and skip
             if self.chess_board.is_previous_player_king_in_check() {
@@ -1406,6 +1416,8 @@ impl SearchWorker {
                 
             // --- STATE COMMITMENT & LEGALITY FILTER ---
             self.process_forward_move(forward_move);
+            self.transposition_table.prefetch(self.chess_board.zobrist_hash());
+
             if self.chess_board.is_previous_player_king_in_check() {
                 self.process_backward_move();
                 continue;
