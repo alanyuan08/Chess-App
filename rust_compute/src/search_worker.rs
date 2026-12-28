@@ -1393,7 +1393,7 @@ impl SearchWorker {
         );
 
         // 7. Quiescence Search Loop (Delta Pruning + SEE Placeholder)
-        const DELTA_MARGIN: i16 = 300;
+        const DELTA_MARGIN: i16 = 200;
         let has_non_pawn = self.chess_board.has_non_pawn_material_for_active_side();
 
         for i in 0..gen_moves.len() {

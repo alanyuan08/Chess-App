@@ -149,7 +149,7 @@ fn main() {
     let mut stdout = io::stdout();
 
     let mut threads: usize = 1;
-    let mut hash_mb: usize = 256;
+    let mut hash_mb: usize = 64;
     let mut move_overhead_ms: u64 = 30;
     let mut game: Option<Arc<ChessGame>> = None;
     let mut search_handle: Option<thread::JoinHandle<()>> = None;
@@ -184,12 +184,20 @@ fn main() {
                     let val = tokens[v_idx + 1..].join(" ");
                     match name.as_str() {
                         "threads" => {
-                            threads = val.parse().unwrap_or(1).clamp(1, 64);
-                            game = None;
+                            let new_threads = val.parse().unwrap_or(1).clamp(1, 64);
+                            if new_threads != threads {
+                                stop_and_join(&game, &mut search_handle);
+                                threads = new_threads;
+                                game = None;
+                            }
                         }
                         "hash" => {
-                            hash_mb = val.parse().unwrap_or(64).clamp(16, 4096);
-                            game = None;
+                            let new_hash = val.parse().unwrap_or(64).clamp(16, 4096);
+                            if new_hash != hash_mb {
+                                stop_and_join(&game, &mut search_handle);
+                                hash_mb = new_hash;
+                                game = None;
+                            }
                         }
                         "move overhead" => {
                             move_overhead_ms = val.parse().unwrap_or(30).clamp(0, 5000);
@@ -199,35 +207,31 @@ fn main() {
                 }
             }
             "isready" => {
-                game.get_or_insert_with(|| Arc::new(ChessGame::init_with_hash(threads, hash_mb, 10)));
+                game.get_or_insert_with(|| {
+                    Arc::new(ChessGame::init_with_hash(threads, hash_mb, 10))
+                });
                 writeln!(stdout, "readyok").unwrap();
             }
             "ucinewgame" => {
+                stop_and_join(&game, &mut search_handle);
                 if let Some(ref g) = game {
-                    g.stop_search();
-                    if let Some(h) = search_handle.take() {
-                        let _ = h.join();
-                    }
                     g.new_game_rust();
                 }
+                is_white_turn = true;
                 is_first_search_of_game = true;
             }
             "position" => {
-                if let Some(ref g) = game {
-                    g.stop_search();
-                    if let Some(h) = search_handle.take() {
-                        let _ = h.join();
-                    }
-                }
-                let g = game.get_or_insert_with(|| Arc::new(ChessGame::init_with_hash(threads, hash_mb, 10)));
+                stop_and_join(&game, &mut search_handle);
+                let g = game.get_or_insert_with(|| {
+                    Arc::new(ChessGame::init_with_hash(threads, hash_mb, 10))
+                });
                 is_white_turn = handle_position(g, &tokens[1..]);
             }
             "go" => {
-                let g = game.get_or_insert_with(|| Arc::new(ChessGame::init_with_hash(threads, hash_mb, 10)));
-                g.stop_search();
-                if let Some(h) = search_handle.take() {
-                    let _ = h.join();
-                }
+                stop_and_join(&game, &mut search_handle);
+                let g = game.get_or_insert_with(|| {
+                    Arc::new(ChessGame::init_with_hash(threads, hash_mb, 10))
+                });
 
                 let limits = parse_go_limits(&tokens[1..]);
                 let g_clone = Arc::clone(g);
@@ -236,32 +240,33 @@ fn main() {
                 is_first_search_of_game = false;
 
                 search_handle = Some(thread::spawn(move || {
-                    let hard_budget_ms = allocate_hard_time_ms(limits, is_white_turn, overhead, warm_up);
+                    let hard_budget_ms =
+                        allocate_hard_time_ms(limits, is_white_turn, overhead, warm_up);
                     let best_move = g_clone.compute_next_move_rust(hard_budget_ms);
+
                     let mut out = io::stdout().lock();
                     let _ = writeln!(out, "bestmove {}", best_move);
                     let _ = out.flush();
                 }));
             }
             "stop" => {
-                if let Some(ref g) = game {
-                    g.stop_search();
-                }
-                if let Some(h) = search_handle.take() {
-                    let _ = h.join();
-                }
+                stop_and_join(&game, &mut search_handle);
             }
             "quit" => {
-                if let Some(ref g) = game {
-                    g.stop_search();
-                }
-                if let Some(h) = search_handle.take() {
-                    let _ = h.join();
-                }
+                stop_and_join(&game, &mut search_handle);
                 break;
             }
             _ => {}
         }
         stdout.flush().unwrap();
+    }
+}
+
+fn stop_and_join(game: &Option<Arc<ChessGame>>, search_handle: &mut Option<thread::JoinHandle<()>>) {
+    if let Some(ref g) = game {
+        g.stop_search();
+    }
+    if let Some(h) = search_handle.take() {
+        let _ = h.join();
     }
 }

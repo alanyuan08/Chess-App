@@ -12,7 +12,8 @@ pub fn queen_moves(
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
 ) {
-    let mut queen_bitboard = chess_board.queens[player_index];
+    // White Queen = index 4, Black Queen = index 10
+    let mut queen_bitboard = chess_board.pieces[player_index * 6 + 4];
     let attacker_idx = (player_index * 6) + (BoardPiece::WQUEEN as usize);
     let attacker_val: i16 = 900;
 

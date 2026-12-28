@@ -251,7 +251,8 @@ pub fn rook_moves(
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
 ) {
-    let mut rook_bitboard = chess_board.rooks[player_index];
+    // White Rook = index 3, Black Rook = index 9
+    let mut rook_bitboard = chess_board.pieces[player_index * 6 + 3];
     let attacker_idx = (player_index * 6) + (BoardPiece::WROOK as usize);
     let attacker_val: i16 = 500;
 

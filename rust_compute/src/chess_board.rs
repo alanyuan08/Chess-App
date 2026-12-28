@@ -15,12 +15,7 @@ use arrayvec::ArrayVec;
 #[cfg_attr(not(target_arch = "aarch64"), repr(C, align(64)))]
 #[derive(Debug, Clone)] 
 pub struct ChessBoard {
-    pub pawns: [u64; 2],
-    pub knights: [u64; 2],
-    pub bishops: [u64; 2],
-    pub rooks: [u64; 2],
-    pub queens: [u64; 2],
-    pub kings: [u64; 2],
+    pub pieces: [u64; 12],
     
     pub all_pieces: [u64; 2],
     pub occupied: u64,
@@ -60,12 +55,7 @@ impl ChessBoard {
         nnue_network: &'static NnueNetwork,
     ) -> Self {
         Self {
-            pawns: [0, 0],
-            knights: [0, 0],
-            bishops: [0, 0],
-            rooks: [0, 0],
-            queens: [0, 0],
-            kings: [0, 0],
+            pieces: [0; 12],
             
             all_pieces: [0, 0],
             occupied: 0,
@@ -83,46 +73,52 @@ impl ChessBoard {
     }
 
     pub fn init_board(&mut self, accumulators: &mut AccumulatorHistory) {
+        const BACK_RANK: [[BoardPiece; 8]; 2] = [
+            [
+                BoardPiece::WROOK, BoardPiece::WKNIGHT, BoardPiece::WBISHOP, BoardPiece::WQUEEN,
+                BoardPiece::WKING, BoardPiece::WBISHOP, BoardPiece::WKNIGHT, BoardPiece::WROOK,
+            ],
+            [
+                BoardPiece::BROOK, BoardPiece::BKNIGHT, BoardPiece::BBISHOP, BoardPiece::BQUEEN,
+                BoardPiece::BKING, BoardPiece::BBISHOP, BoardPiece::BKNIGHT, BoardPiece::BROOK,
+            ],
+        ];
+        const PAWNS: [BoardPiece; 2] = [BoardPiece::WPAWN, BoardPiece::BPAWN];
+
         for color in 0..2 {
             // Ranks: White = 0 & 1, Black = 6 & 7
             let piece_rank_offset = if color == 0 { 0 } else { 56 };
             let pawn_rank_offset  = if color == 0 { 8 } else { 48 };
 
             // 1. Initialize Pawns
+            let pawn_piece = PAWNS[color];
             for i in 0..8 {
                 let sq = pawn_rank_offset + i;
-                self.pawns[color] |= 1u64 << sq;
-                self.mailbox[sq] = if color == 0 { BoardPiece::WPAWN } else { BoardPiece::BPAWN };
+                self.pieces[(pawn_piece as usize) - 1] |= 1u64 << sq;
+                self.mailbox[sq] = pawn_piece;
             }
 
-            // 2. Initialize Major Pieces (Bitboards)
-            self.rooks[color]   |= (1u64 << piece_rank_offset) | (1u64 << (piece_rank_offset + 7));
-            self.knights[color] |= (1u64 << (piece_rank_offset + 1)) | (1u64 << (piece_rank_offset + 6));
-            self.bishops[color] |= (1u64 << (piece_rank_offset + 2)) | (1u64 << (piece_rank_offset + 5));
-            self.queens[color]  |= 1u64 << (piece_rank_offset + 3);
-            self.kings[color]   |= 1u64 << (piece_rank_offset + 4);
+            // 2. Initialize Major Pieces (Mailbox + Bitboards together)
+            let back_rank = &BACK_RANK[color];
+            self.mailbox[piece_rank_offset..piece_rank_offset + 8].copy_from_slice(back_rank);
 
-            // 3. Initialize Major Pieces (Mailbox)
-            let pieces = if color == 0 {
-                [BoardPiece::WROOK, BoardPiece::WKNIGHT, BoardPiece::WBISHOP, BoardPiece::WQUEEN, 
-                BoardPiece::WKING, BoardPiece::WBISHOP, BoardPiece::WKNIGHT, BoardPiece::WROOK]
-            } else {
-                [BoardPiece::BROOK, BoardPiece::BKNIGHT, BoardPiece::BBISHOP, BoardPiece::BQUEEN, 
-                BoardPiece::BKING, BoardPiece::BBISHOP, BoardPiece::BKNIGHT, BoardPiece::BROOK]
-            };
+            for (i, &piece) in back_rank.iter().enumerate() {
+                let sq = piece_rank_offset + i;
+                self.pieces[(piece as usize) - 1] |= 1u64 << sq;
+            }
 
-            self.mailbox[piece_rank_offset..8 + piece_rank_offset].copy_from_slice(&pieces);
+            // 3. Composite Bitboards (slices 0..6 for White, 6..12 for Black)
+            let color_offset = color * 6;
+            self.all_pieces[color] = self.pieces[color_offset..color_offset + 6]
+                .iter()
+                .fold(0, |acc, &bb| acc | bb);
 
-            // 4. Composite Bitboards
-            self.all_pieces[color] = self.pawns[color] | self.rooks[color] | 
-                                    self.knights[color] | self.bishops[color] | 
-                                    self.queens[color] | self.kings[color];
             self.occupied |= self.all_pieces[color];
-
-            // 5. Compute Zobrist
-            self.zobrist_hash = self.compute_zobrist_from_scratch();
         }
 
+        // 4. Compute Zobrist once after both sides are set
+        self.zobrist_hash = self.compute_zobrist_from_scratch();
+        
         // Init Accumulator
         self.create_accumulator_from_scratch(accumulators);    
     }
@@ -138,12 +134,7 @@ impl ChessBoard {
         }
 
         // 1. Reset ALL bitboards, mailbox squares, castling rights, and en-passant
-        self.pawns = [0; 2];
-        self.knights = [0; 2];
-        self.bishops = [0; 2];
-        self.rooks = [0; 2];
-        self.queens = [0; 2];
-        self.kings = [0; 2];
+        self.pieces = [0; 12];
         self.all_pieces = [0; 2];
         self.occupied = 0;
         self.mailbox = [BoardPiece::NONE; 64];
@@ -173,21 +164,22 @@ impl ChessBoard {
                 let side_idx = if ch.is_uppercase() { 0 } else { 1 };
 
                 let board_piece = match ch {
-                    'P' => { self.pawns[0] |= bit; BoardPiece::WPAWN }
-                    'N' => { self.knights[0] |= bit; BoardPiece::WKNIGHT }
-                    'B' => { self.bishops[0] |= bit; BoardPiece::WBISHOP }
-                    'R' => { self.rooks[0] |= bit; BoardPiece::WROOK }
-                    'Q' => { self.queens[0] |= bit; BoardPiece::WQUEEN }
-                    'K' => { self.kings[0] |= bit; BoardPiece::WKING }
-                    'p' => { self.pawns[1] |= bit; BoardPiece::BPAWN }
-                    'n' => { self.knights[1] |= bit; BoardPiece::BKNIGHT }
-                    'b' => { self.bishops[1] |= bit; BoardPiece::BBISHOP }
-                    'r' => { self.rooks[1] |= bit; BoardPiece::BROOK }
-                    'q' => { self.queens[1] |= bit; BoardPiece::BQUEEN }
-                    'k' => { self.kings[1] |= bit; BoardPiece::BKING }
+                    'P' => BoardPiece::WPAWN,
+                    'N' => BoardPiece::WKNIGHT,
+                    'B' => BoardPiece::WBISHOP,
+                    'R' => BoardPiece::WROOK,
+                    'Q' => BoardPiece::WQUEEN,
+                    'K' => BoardPiece::WKING,
+                    'p' => BoardPiece::BPAWN,
+                    'n' => BoardPiece::BKNIGHT,
+                    'b' => BoardPiece::BBISHOP,
+                    'r' => BoardPiece::BROOK,
+                    'q' => BoardPiece::BQUEEN,
+                    'k' => BoardPiece::BKING,
                     _ => return Err("Invalid FEN: unknown piece character"),
                 };
 
+                self.pieces[(board_piece as usize) - 1] |= bit;
                 self.all_pieces[side_idx] |= bit;
                 self.occupied |= bit;
                 self.mailbox[sq] = board_piece;
@@ -234,13 +226,13 @@ impl ChessBoard {
     
     // Null Move Pruning Zugzwang
     pub fn has_major_pieces(&self) -> bool {
-        let side_idx = self.active_player as usize;
-
-        // Check only the active player's pieces
-        (self.knights[side_idx] 
-            | self.bishops[side_idx] 
-            | self.rooks[side_idx] 
-            | self.queens[side_idx]) != 0
+        let offset = (self.active_player as usize) * 6;
+        
+        // Indices 1..=4 relative to side offset: Bishop, Knight, Rook, Queen
+        (self.pieces[offset + 1]
+            | self.pieces[offset + 2]
+            | self.pieces[offset + 3]
+            | self.pieces[offset + 4]) != 0
     }
 
     // Compute Init Zobritist
@@ -280,17 +272,7 @@ impl ChessBoard {
 
     // Return Index
     pub fn player_index(&self, player_side: Side) -> usize {
-        match player_side {
-            Side::WHITE => {
-                0
-            },
-            Side::BLACK => {
-                1
-            },
-            Side::NONE => {
-                2
-            }
-        }
+        player_side as usize
     }
 
     // Return Castle Rights
@@ -326,42 +308,46 @@ impl ChessBoard {
     // Used to Calculate Castling 
     pub fn compute_attack_targets(&self, attacking_side: Side) -> u64 {
         let mut attacks = 0u64;
-        let index = self.player_index(attacking_side);
+        let index = attacking_side as usize;
         let defender_index = 1 - index;
-        
-        let defender_king_bb = self.kings[defender_index];
+
+        let atk_offset = index * 6;
+        let def_offset = defender_index * 6;
+
+        // Exclude defender's king so sliders X-ray through it (prevents king stepping back along check rays)
+        let defender_king_bb = self.pieces[def_offset + 5];
         let occ = self.occupied ^ defender_king_bb;
 
-        // 1. Pawns
-        let pawns = self.pawns[index];
-        if attacking_side == Side::BLACK {  
+        // 1. Pawns (offset + 0)
+        let pawns = self.pieces[atk_offset];
+        if attacking_side == Side::BLACK {
             attacks |= black_pawn_attacks(pawns);
         } else {
             attacks |= white_pawn_attacks(pawns);
         }
 
-        // 2. Knights
-        let mut knights = self.knights[index];
+        // 2. Knights (offset + 2)
+        let mut knights = self.pieces[atk_offset + 2];
         while knights != 0 {
             attacks |= KNIGHT_ATTACKS[knights.trailing_zeros() as usize];
             knights &= knights - 1;
         }
 
-        // 3. Kings
-        let mut kings = self.kings[index];
-        while kings != 0 {
-            attacks |= KING_ATTACKS[kings.trailing_zeros() as usize];
-            kings &= kings - 1;
-        }
+        // 3. King (offset + 5) — single lookup instead of a while loop since there is always 1 king
+        let king_bb = self.pieces[atk_offset + 5];
+        debug_assert_ne!(king_bb, 0);
+        attacks |= KING_ATTACKS[king_bb.trailing_zeros() as usize];
 
-        // 4. Sliders (Bishops, Rooks, Queens)
-        let mut bishops = self.bishops[index] | self.queens[index];
+        // 4. Sliders: Bishops + Queens (offsets +1, +4) and Rooks + Queens (offsets +3, +4)
+        let queens = self.pieces[atk_offset + 4];
+
+        let mut bishops = self.pieces[atk_offset + 1] | queens;
         while bishops != 0 {
             attacks |= bishop_attack_paths(bishops.trailing_zeros() as u8, occ);
             bishops &= bishops - 1;
         }
 
-        let mut rooks = self.rooks[index] | self.queens[index];
+        let mut rooks = self.pieces[atk_offset + 3] | queens;
         while rooks != 0 {
             attacks |= rook_attack_paths(rooks.trailing_zeros() as u8, occ);
             rooks &= rooks - 1;
@@ -369,50 +355,51 @@ impl ChessBoard {
 
         attacks
     }
-    
+        
     // Used for King Safety 
     pub fn is_square_attacked(&self, sq: usize, attacking_side: Side) -> bool {
-        let attacker_idx = self.player_index(attacking_side);
+        let attacker_idx = attacking_side as usize;
         let defender_idx = 1 - attacker_idx;
+        let atk_offset = attacker_idx * 6;
         let occ = self.occupied;
 
-        // 1. Pawns, Knights, Kings (1-cycle L1 bitboard masks, zero shifts or branches)
-        if (PAWN_ATTACKS[defender_idx][sq] & self.pawns[attacker_idx]) != 0 {
-            return true;
-        }
-            
-        // 2. Knights & Kings (1-cycle L1 bitboard masks)
-        if (KNIGHT_ATTACKS[sq] & self.knights[attacker_idx]) != 0 {
-            return true;
-        }
-        if (KING_ATTACKS[sq] & self.kings[attacker_idx]) != 0 {
+        // 1. Pawns (offset + 0)
+        if (PAWN_ATTACKS[defender_idx][sq] & self.pieces[atk_offset]) != 0 {
             return true;
         }
 
-        let queens = self.queens[attacker_idx];
+        // 2. Knights (offset + 2) & Kings (offset + 5)
+        if (KNIGHT_ATTACKS[sq] & self.pieces[atk_offset + 2]) != 0 {
+            return true;
+        }
+        if (KING_ATTACKS[sq] & self.pieces[atk_offset + 5]) != 0 {
+            return true;
+        }
 
-        // 3. Diagonal Sliders (Bishops & Queens)
-        let bishops_queens = self.bishops[attacker_idx] | queens;
+        let queens = self.pieces[atk_offset + 4];
+
+        // 3. Diagonal Sliders: Bishops (offset + 1) & Queens (offset + 4)
+        let bishops_queens = self.pieces[atk_offset + 1] | queens;
         if (bishop_attack_paths(sq as u8, occ) & bishops_queens) != 0 {
             return true;
         }
 
-        // 4. Orthogonal Sliders (Rooks & Queens)
-        let rooks_queens = self.rooks[attacker_idx] | queens;
+        // 4. Orthogonal Sliders: Rooks (offset + 3) & Queens (offset + 4)
+        let rooks_queens = self.pieces[atk_offset + 3] | queens;
         (rook_attack_paths(sq as u8, occ) & rooks_queens) != 0
     }
 
     // Check if current player can capture opponent King
     pub fn is_previous_player_king_in_check(&self) -> bool {
-        let opponent_index = self.player_index(self.opponent_player());
-        let opponent_king_sq = self.kings[opponent_index].trailing_zeros() as usize;
+        let opponent_index = self.opponent_player() as usize;
+        let opponent_king_sq = self.pieces[opponent_index * 6 + 5].trailing_zeros() as usize;
         self.is_square_attacked(opponent_king_sq, self.active_player)
     }
 
     // Check if current board is in check
     pub fn is_in_check(&self) -> bool {
-        let current_player_index = self.player_index(self.active_player);
-        let current_king_sq = self.kings[current_player_index].trailing_zeros() as usize;
+        let current_player_index = self.active_player as usize;
+        let current_king_sq = self.pieces[current_player_index * 6 + 5].trailing_zeros() as usize;
         self.is_square_attacked(current_king_sq, self.opponent_player())
     }
 
@@ -522,15 +509,7 @@ impl ChessBoard {
         let player_index = piece_player(move_piece);
         let from_to_bb = (1u64 << start_sq) | (1u64 << end_sq);
 
-        match move_piece {
-            BoardPiece::WPAWN | BoardPiece::BPAWN => self.pawns[player_index] ^= from_to_bb,
-            BoardPiece::WBISHOP | BoardPiece::BBISHOP => self.bishops[player_index] ^= from_to_bb,
-            BoardPiece::WKNIGHT | BoardPiece::BKNIGHT => self.knights[player_index] ^= from_to_bb,
-            BoardPiece::WROOK | BoardPiece::BROOK => self.rooks[player_index] ^= from_to_bb,
-            BoardPiece::WQUEEN | BoardPiece::BQUEEN => self.queens[player_index] ^= from_to_bb,
-            BoardPiece::WKING | BoardPiece::BKING => self.kings[player_index] ^= from_to_bb,
-            BoardPiece::NONE => return,
-        }
+        self.pieces[piece_type - 1] ^= from_to_bb;
 
         self.mailbox[start_sq] = BoardPiece::NONE;
         self.mailbox[end_sq] = move_piece;
@@ -551,15 +530,8 @@ impl ChessBoard {
         let player_index = piece_player(remove_piece);
         let sq_bb = 1u64 << remove_sq;
 
-        match remove_piece {
-            BoardPiece::WPAWN | BoardPiece::BPAWN => self.pawns[player_index] ^= sq_bb,
-            BoardPiece::WBISHOP | BoardPiece::BBISHOP => self.bishops[player_index] ^= sq_bb,
-            BoardPiece::WKNIGHT | BoardPiece::BKNIGHT => self.knights[player_index] ^= sq_bb,
-            BoardPiece::WROOK | BoardPiece::BROOK => self.rooks[player_index] ^= sq_bb,
-            BoardPiece::WQUEEN | BoardPiece::BQUEEN => self.queens[player_index] ^= sq_bb,
-            BoardPiece::WKING | BoardPiece::BKING => self.kings[player_index] ^= sq_bb,
-            BoardPiece::NONE => return,
-        }
+        // Maps 1..=12 (BoardPiece) to 0..=11
+        self.pieces[remove_piece_type - 1] ^= sq_bb;
 
         self.mailbox[remove_sq] = BoardPiece::NONE;
         self.all_pieces[player_index] ^= sq_bb;
@@ -576,15 +548,8 @@ impl ChessBoard {
         let player_index = piece_player(piece_type);
         let sq_bb = 1u64 << place_sq;
 
-        match piece_type {
-            BoardPiece::WPAWN | BoardPiece::BPAWN => self.pawns[player_index] ^= sq_bb,
-            BoardPiece::WBISHOP | BoardPiece::BBISHOP => self.bishops[player_index] ^= sq_bb,
-            BoardPiece::WKNIGHT | BoardPiece::BKNIGHT => self.knights[player_index] ^= sq_bb,
-            BoardPiece::WROOK | BoardPiece::BROOK => self.rooks[player_index] ^= sq_bb,
-            BoardPiece::WQUEEN | BoardPiece::BQUEEN => self.queens[player_index] ^= sq_bb,
-            BoardPiece::WKING | BoardPiece::BKING => self.kings[player_index] ^= sq_bb,
-            BoardPiece::NONE => return,
-        }
+        // Maps 1..=12 (BoardPiece) to 0..=11
+        self.pieces[add_piece_type - 1] ^= sq_bb;
 
         self.mailbox[place_sq] = piece_type;
         self.all_pieces[player_index] ^= sq_bb;
@@ -615,7 +580,6 @@ impl ChessBoard {
             (before != next_bucket) || (after != next_mirror)
         }
     }
-
 
     pub fn execute_move(&mut self, move_command: ForwardMove) -> BoardPiece {
         let prev_en_passant = self.en_passant;
@@ -929,9 +893,12 @@ impl ChessBoard {
     // Create from Scratch
     pub fn create_accumulator_from_scratch(&mut self, accumulators: &mut AccumulatorHistory) {
         // 1. Retrieve raw bitboard king squares for coordinate mapping references
-        let w_king_sq = self.kings[Side::WHITE as usize].trailing_zeros() as u8;
-        let b_king_sq = self.kings[Side::BLACK as usize].trailing_zeros() as u8;
-        
+        let w_king_bb = self.pieces[5];
+        let b_king_bb = self.pieces[11];
+
+        let w_king_sq = w_king_bb.trailing_zeros() as u8;
+        let b_king_sq = b_king_bb.trailing_zeros() as u8;
+
         // Grab current accumulator frame using explicit slice indexing
         let current_frame = &mut accumulators.moves[self.ply];
         let target_white: &mut [i16; 256] = &mut current_frame.white;
@@ -949,8 +916,8 @@ impl ChessBoard {
         let white_occupied = self.all_pieces[Side::WHITE as usize];
         let black_occupied = self.all_pieces[Side::BLACK as usize];
 
-        let mut white_pieces_bitboard = (white_occupied & !self.kings[Side::WHITE as usize]) | black_occupied;
-        let mut black_pieces_bitboard = (black_occupied & !self.kings[Side::BLACK as usize]) | white_occupied;
+        let mut white_pieces_bitboard = (white_occupied & !w_king_bb) | black_occupied;
+        let mut black_pieces_bitboard = (black_occupied & !b_king_bb) | white_occupied;
 
         // Allocate local index collector arrays matching your exact 35 token ceiling
         let mut white_indices = [0usize; 35];
@@ -1151,8 +1118,8 @@ impl ChessBoard {
         let moving_side = piece_player(move_piece);
 
         // King squares are guaranteed unchanged along any non-refresh `Dirty` chain
-        let w_king_sq = self.kings[Side::WHITE as usize].trailing_zeros() as u8;
-        let b_king_sq = self.kings[Side::BLACK as usize].trailing_zeros() as u8;
+        let w_king_sq = self.pieces[5].trailing_zeros() as u8;
+        let b_king_sq = self.pieces[11].trailing_zeros() as u8;
 
         // 1. Resolve target piece (handles promotions)
         let added_piece = match move_type {
@@ -1276,8 +1243,11 @@ impl ChessBoard {
     }
 
     pub fn has_non_pawn_material_for_active_side(&self) -> bool {
-        let side = self.active_player as usize;
-        (self.knights[side] | self.bishops[side] | self.rooks[side] | self.queens[side]) != 0
+        let offset = (self.active_player as usize) * 6;
+        (self.pieces[offset + 1]
+            | self.pieces[offset + 2]
+            | self.pieces[offset + 3]
+            | self.pieces[offset + 4]) != 0
     }
 
     pub fn increment_ply(&mut self) {
@@ -1291,39 +1261,36 @@ impl ChessBoard {
     /// Pulls the least valuable piece out of the attacker pool for `stm` (0 = White, 1 = Black).
     /// Lightweight version for move ordering: skips pin masks and king check-legality simulations.
     pub fn get_least_valuable_attacker(&self, attackers_pool: u64, stm: usize) -> (u8, BoardPiece) {
+        // Ordered from least valuable to most valuable: Pawn, Knight, Bishop, Rook, Queen, King
+        const SEARCH_ORDER: [[(usize, BoardPiece); 6]; 2] = [
+            [
+                (0, BoardPiece::WPAWN),
+                (2, BoardPiece::WKNIGHT),
+                (1, BoardPiece::WBISHOP),
+                (3, BoardPiece::WROOK),
+                (4, BoardPiece::WQUEEN),
+                (5, BoardPiece::WKING),
+            ],
+            [
+                (6, BoardPiece::BPAWN),
+                (8, BoardPiece::BKNIGHT),
+                (7, BoardPiece::BBISHOP),
+                (9, BoardPiece::BROOK),
+                (10, BoardPiece::BQUEEN),
+                (11, BoardPiece::BKING),
+            ],
+        ];
+
         let pool = attackers_pool & self.all_pieces[stm];
         if pool == 0 {
             return (0, BoardPiece::NONE);
         }
 
-        let pawns = pool & self.pawns[stm];
-        if pawns != 0 {
-            return (pawns.trailing_zeros() as u8, if stm == 0 { BoardPiece::WPAWN } else { BoardPiece::BPAWN });
-        }
-
-        let knights = pool & self.knights[stm];
-        if knights != 0 {
-            return (knights.trailing_zeros() as u8, if stm == 0 { BoardPiece::WKNIGHT } else { BoardPiece::BKNIGHT });
-        }
-
-        let bishops = pool & self.bishops[stm];
-        if bishops != 0 {
-            return (bishops.trailing_zeros() as u8, if stm == 0 { BoardPiece::WBISHOP } else { BoardPiece::BBISHOP });
-        }
-
-        let rooks = pool & self.rooks[stm];
-        if rooks != 0 {
-            return (rooks.trailing_zeros() as u8, if stm == 0 { BoardPiece::WROOK } else { BoardPiece::BROOK });
-        }
-
-        let queens = pool & self.queens[stm];
-        if queens != 0 {
-            return (queens.trailing_zeros() as u8, if stm == 0 { BoardPiece::WQUEEN } else { BoardPiece::BQUEEN });
-        }
-
-        let kings = pool & self.kings[stm];
-        if kings != 0 {
-            return (kings.trailing_zeros() as u8, if stm == 0 { BoardPiece::WKING } else { BoardPiece::BKING });
+        for &(piece_idx, board_piece) in &SEARCH_ORDER[stm] {
+            let subset = pool & self.pieces[piece_idx];
+            if subset != 0 {
+                return (subset.trailing_zeros() as u8, board_piece);
+            }
         }
 
         (0, BoardPiece::NONE)
@@ -1332,27 +1299,32 @@ impl ChessBoard {
     /// Aggregates non-sliding attackers targeting a square using your native function hooks.
     pub fn get_leaper_attacks_to(&self, target_sq: u8) -> u64 {
         let target_bb = 1u64 << target_sq;
+        let sq = target_sq as usize;
 
-        // Knights & Kings
-        let mut leapers = KNIGHT_ATTACKS[target_sq as usize] & (self.knights[0] | self.knights[1]);
-        leapers |= KING_ATTACKS[target_sq as usize] & (self.kings[0] | self.kings[1]);
+        // Knights (W=2, B=8) & Kings (W=5, B=11)
+        let mut leapers = KNIGHT_ATTACKS[sq] & (self.pieces[2] | self.pieces[8]);
+        leapers |= KING_ATTACKS[sq] & (self.pieces[5] | self.pieces[11]);
 
-        // White Pawns attacking target_sq (located south-west/south-east of target)
+        // White Pawns (index 0) attacking target_sq (located south-west/south-east of target)
         let white_pawn_attackers = ((target_bb >> 9) & NOT_H_FILE) | ((target_bb >> 7) & NOT_A_FILE);
-        leapers |= white_pawn_attackers & self.pawns[0];
+        leapers |= white_pawn_attackers & self.pieces[0];
 
-        // Black Pawns attacking target_sq (located north-west/north-east of target)
+        // Black Pawns (index 6) attacking target_sq (located north-west/north-east of target)
         let black_pawn_attackers = ((target_bb << 7) & NOT_H_FILE) | ((target_bb << 9) & NOT_A_FILE);
-        leapers |= black_pawn_attackers & self.pawns[1];
+        leapers |= black_pawn_attackers & self.pieces[6];
 
         leapers
     }
 
     /// Generates sliding attacks on the fly using your engine's ray paths.
     fn get_slider_attackers(&self, target_sq: u8, occupied: u64) -> u64 {
-        let queens = self.queens[0] | self.queens[1];
-        (bishop_attack_paths(target_sq, occupied) & (self.bishops[0] | self.bishops[1] | queens))
-            | (rook_attack_paths(target_sq, occupied) & (self.rooks[0] | self.rooks[1] | queens))
+        // Queens: White (4), Black (10)
+        let queens = self.pieces[4] | self.pieces[10];
+
+        // Bishops: White (1), Black (7) | Rooks: White (3), Black (9)
+        (bishop_attack_paths(target_sq, occupied) & (self.pieces[1] | self.pieces[7] | queens))
+
+            | (rook_attack_paths(target_sq, occupied) & (self.pieces[3] | self.pieces[9] | queens))
     }
 
     /// Stockfish-style threshold SEE for pure captures and en passant moves.
@@ -1380,7 +1352,7 @@ impl ChessBoard {
         let mut live_pieces = (self.all_pieces[0] | self.all_pieces[1]) & !from_bb & !capture_bb;
         let mut occupancy = live_pieces | target_bb;
 
-        let kings_attacking = KING_ATTACKS[m.end_sq as usize] & (self.kings[0] | self.kings[1]);
+        let kings_attacking = KING_ATTACKS[m.end_sq as usize] & (self.pieces[5] | self.pieces[11]);
         let mut attackers_pool = (self.get_leaper_attacks_to(m.end_sq)
             | kings_attacking
             | self.get_slider_attackers(m.end_sq, occupancy))

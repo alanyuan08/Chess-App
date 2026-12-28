@@ -85,7 +85,8 @@ pub fn white_pawn_moves(
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
 ) {
-    let white_pawns = chess_board.pawns[player_index];
+    // White Pawn = index 0, Black Pawn = index 6
+    let white_pawns = chess_board.pieces[player_index * 6];
     let black_pieces = chess_board.all_pieces[opp_index];
     let occupancy = chess_board.occupied;
 
@@ -332,7 +333,8 @@ pub fn black_pawn_moves(
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
 ) {
-    let black_pawns = chess_board.pawns[player_index];
+    // White Pawn = index 0, Black Pawn = index 6
+    let black_pawns = chess_board.pieces[player_index * 6];
     let white_pieces = chess_board.all_pieces[opp_index];
     let occupancy = chess_board.occupied;
 
