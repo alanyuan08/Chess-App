@@ -409,16 +409,17 @@ impl SearchWorker {
             return false;
         }
 
+        if self.traversed_positions[len - 3] == 0 || self.traversed_positions[len - 2] == 0 {
+            return false;
+        }
+
         let current_hash = self.chess_board.zobrist_hash();
-        let target_repeats = if ply > 0 { 2 } else { 3 };
+        // Index where the current search started (the root position)
+        let root_idx = len.saturating_sub(1 + ply as usize);
         let mut count = 1;
 
-        // Start 4 plies ago (`len - 5`), since 2 plies ago (`len - 3`) can never repeat
         let mut i = len - 5;
-
         loop {
-            // Check BOTH `i` and `i + 1` so stepping by 2 never jumps over a `0` sentinel
-            // (e.g., a null move or irreversible reset placed on an odd ply!)
             let h = self.traversed_positions[i];
             if h == 0 || self.traversed_positions[i + 1] == 0 {
                 break;
@@ -426,7 +427,7 @@ impl SearchWorker {
 
             if h == current_hash {
                 count += 1;
-                if count >= target_repeats {
+                if i >= root_idx || count >= 3 {
                     return true;
                 }
             }
@@ -1264,14 +1265,7 @@ impl SearchWorker {
         let is_first_qply = q_ply == 0;
         let king_in_check = self.chess_board.is_in_check();
 
-        // 2. Three Move Repetition Draw
-        if (is_first_qply || king_in_check) && self.is_three_move_repetition(ply) {
-            return SearchResult { 
-                score: 0, 
-                best_move: ForwardMove::NULL_MOVE,
-                was_aborted: false,
-            };
-        }
+        // 2. Three Move Repetition Draw (DROPPED)
 
         // 3. Hard Depth/Ply Cap: prevents check-evasion explosions and stack overflows
         if q_ply >= MAX_Q_PLY {
@@ -1393,7 +1387,7 @@ impl SearchWorker {
         );
 
         // 7. Quiescence Search Loop (Delta Pruning + SEE Placeholder)
-        const DELTA_MARGIN: i16 = 200;
+        const DELTA_MARGIN: i16 = 300;
         let has_non_pawn = self.chess_board.has_non_pawn_material_for_active_side();
 
         for i in 0..gen_moves.len() {
