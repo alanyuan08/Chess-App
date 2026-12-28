@@ -389,19 +389,17 @@ impl ChessBoard {
             return true;
         }
 
+        let queens = self.queens[attacker_idx];
+
         // 3. Diagonal Sliders (Bishops & Queens)
-        let bishops_queens = self.bishops[attacker_idx] | self.queens[attacker_idx];
-        if bishops_queens != 0 && (bishop_attack_paths(sq as u8, occ) & bishops_queens) != 0 {
+        let bishops_queens = self.bishops[attacker_idx] | queens;
+        if (bishop_attack_paths(sq as u8, occ) & bishops_queens) != 0 {
             return true;
         }
 
         // 4. Orthogonal Sliders (Rooks & Queens)
-        let rooks_queens = self.rooks[attacker_idx] | self.queens[attacker_idx];
-        if rooks_queens != 0 && (rook_attack_paths(sq as u8, occ) & rooks_queens) != 0 {
-            return true;
-        }
-
-        false
+        let rooks_queens = self.rooks[attacker_idx] | queens;
+        (rook_attack_paths(sq as u8, occ) & rooks_queens) != 0
     }
 
     // Check if current player can capture opponent King
