@@ -39,7 +39,8 @@ pub fn knight_moves(
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
 ) {
-    let mut knight_bitboard = chess_board.knights[player_index];
+    // White Knight = index 2, Black Knight = index 8
+    let mut knight_bitboard = chess_board.pieces[player_index * 6 + 2];
     let attacker_idx = (player_index * 6) + (BoardPiece::WKNIGHT as usize);
     let attacker_val: i16 = 300;
 

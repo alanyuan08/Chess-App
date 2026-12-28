@@ -45,7 +45,6 @@ pub struct SearchWorker  {
 
     thread_buffer: NnueInferenceBuffer,
     board_accumulator: AccumulatorHistory,
-    acc_dirty: [bool; MAX_MOVES_ALLOCATION],
     
     previous_score: i16,
     stop_signal: Arc<AtomicBool>,
@@ -89,8 +88,7 @@ impl SearchWorker {
 
             thread_buffer: NnueInferenceBuffer::default(),
             board_accumulator,
-            acc_dirty: [false; MAX_MOVES_ALLOCATION],
-
+ 
             previous_score: 0,
             stop_signal,
             age: 0,
@@ -100,7 +98,6 @@ impl SearchWorker {
     pub fn reset_board(&mut self, fen: &str) {
         self.history_index = 0;
         self.position_stack_len = 0;
-        self.acc_dirty = [false; MAX_MOVES_ALLOCATION];
         let _ = self.chess_board.set_fen(fen, &mut self.board_accumulator);
     }
 
@@ -412,15 +409,25 @@ impl SearchWorker {
             return false;
         }
 
-        let current_hash = self.chess_board.zobrist_hash();
-        let target_repeats = if ply > 0 { 2 } else { 3 };
-        let mut count = 1;
-        let mut i = len - 3;
+        if self.traversed_positions[len - 3] == 0 || self.traversed_positions[len - 2] == 0 {
+            return false;
+        }
 
-        while self.traversed_positions[i] != 0 {
-            if self.traversed_positions[i] == current_hash {
+        let current_hash = self.chess_board.zobrist_hash();
+        // Index where the current search started (the root position)
+        let root_idx = len.saturating_sub(1 + ply as usize);
+        let mut count = 1;
+
+        let mut i = len - 5;
+        loop {
+            let h = self.traversed_positions[i];
+            if h == 0 || self.traversed_positions[i + 1] == 0 {
+                break;
+            }
+
+            if h == current_hash {
                 count += 1;
-                if count == target_repeats {
+                if i >= root_idx || count >= 3 {
                     return true;
                 }
             }
@@ -443,57 +450,63 @@ impl SearchWorker {
     fn process_forward_move(&mut self, forward_move: ForwardMove) {
         let prev_castle_rights = self.chess_board.castle_rights();
         let prev_en_passant = self.chess_board.en_passant();
+        let prev_zobrist_hash = self.chess_board.zobrist_hash();
+
         let parent_ply = self.history_index;
         let child_ply = parent_ply + 1;
 
         self.chess_board.increment_ply();
 
-        let mut captured_piece = BoardPiece::NONE;
         let move_type = forward_move.move_type;
-        let mut child_dirty = self.acc_dirty[parent_ply];
 
-        if move_type == MoveFlag::NULL {
-            self.chess_board.execute_move(forward_move);
-            if !child_dirty {
-                self.chess_board.null_move_accumulator(&mut self.board_accumulator);
-            }
-            self.push_null_position();
+        // 1. Grab moved_piece BEFORE execute_move clears start_sq!
+        let moved_piece = if move_type == MoveFlag::NULL {
+            BoardPiece::NONE
         } else {
-            if child_dirty || self.chess_board.does_move_cross_king_bucket(forward_move) {
-                captured_piece = self.chess_board.execute_move(forward_move);
-                child_dirty = true;
-            } else {
-                captured_piece = self.chess_board.make_move_with_accumulator(
-                    forward_move,
-                    prev_castle_rights,
-                    &mut self.board_accumulator,
-                );
-            }
-            self.push_position();
-        }
+            self.chess_board.mailbox[forward_move.start_sq as usize]
+        };
 
-        self.history[parent_ply] = UndoMove {
-            start_sq: forward_move.start_sq,
-            end_sq: forward_move.end_sq,
-            capture_sq: forward_move.capture_sq,
+        // 2. Check king bucket crossing BEFORE execute_move (or adjust if your helper expects post-move state)
+        let parent_needs_refresh = parent_ply > 0 && self.history[parent_ply - 1].needs_acc_refresh();
+        let child_needs_refresh = if move_type == MoveFlag::NULL {
+            self.push_null_position();
+            parent_needs_refresh
+        } else {
+            self.push_position();
+            parent_needs_refresh || self.chess_board.does_move_cross_king_bucket(forward_move)
+        };
+
+        // 3. Execute the move on the board
+        let captured_piece = self.chess_board.execute_move(forward_move);
+
+        // 4. Construct the packed 16-byte UndoMove with AccState
+        let acc_state = if child_needs_refresh {
+            AccState::NeedsRefresh
+        } else {
+            AccState::Dirty
+        };
+
+        self.history[parent_ply] = UndoMove::new(
+            prev_zobrist_hash,
+            forward_move.start_sq,
+            forward_move.end_sq,
+            forward_move.capture_sq,
             prev_castle_rights,
             prev_en_passant,
             move_type,
             captured_piece,
-        };
+            moved_piece,
+            acc_state,
+        );
 
-        self.acc_dirty[child_ply] = child_dirty;
         self.history_index = child_ply;
     }
 
     fn process_backward_move(&mut self) {
-        if self.history_index == 0 {
-            return;
-        }
-
         self.history_index -= 1;
         let undo_move = self.history[self.history_index];
-        self.chess_board.unmake_move();
+        
+        self.chess_board.decrement_ply();
 
         // ChessBoard Undo Move
         self.chess_board.unexecute_move(undo_move);
@@ -557,7 +570,7 @@ impl SearchWorker {
         self.chess_board.evaluate(
             &mut self.board_accumulator,
             &mut self.thread_buffer,
-            &mut self.acc_dirty[self.history_index],
+            &mut self.history,
         )
     }
 
@@ -696,7 +709,7 @@ impl SearchWorker {
             return self.quiescence_search(alpha, beta, ply, 0);
         }
 
-        let is_pv = beta - alpha > 1;
+        let is_pv = (beta as i32) - (alpha as i32) > 1;
         let ply_idx = (ply as usize) & 127;
 
         let static_eval = if king_in_check {
@@ -980,6 +993,7 @@ impl SearchWorker {
             self.move_stack[ply_idx] = (mover, forward_move.end_sq as usize);
 
             self.process_forward_move(forward_move);
+            self.transposition_table.prefetch(self.chess_board.zobrist_hash());
 
             // Pseudo-legal move exposes own king to check: undo and skip
             if self.chess_board.is_previous_player_king_in_check() {
@@ -1251,14 +1265,7 @@ impl SearchWorker {
         let is_first_qply = q_ply == 0;
         let king_in_check = self.chess_board.is_in_check();
 
-        // 2. Three Move Repetition Draw
-        if (is_first_qply || king_in_check) && self.is_three_move_repetition(ply) {
-            return SearchResult { 
-                score: 0, 
-                best_move: ForwardMove::NULL_MOVE,
-                was_aborted: false,
-            };
-        }
+        // 2. Three Move Repetition Draw (DROPPED)
 
         // 3. Hard Depth/Ply Cap: prevents check-evasion explosions and stack overflows
         if q_ply >= MAX_Q_PLY {
@@ -1380,7 +1387,7 @@ impl SearchWorker {
         );
 
         // 7. Quiescence Search Loop (Delta Pruning + SEE Placeholder)
-        const DELTA_MARGIN: i16 = 200;
+        const DELTA_MARGIN: i16 = 300;
         let has_non_pawn = self.chess_board.has_non_pawn_material_for_active_side();
 
         for i in 0..gen_moves.len() {
@@ -1403,6 +1410,8 @@ impl SearchWorker {
                 
             // --- STATE COMMITMENT & LEGALITY FILTER ---
             self.process_forward_move(forward_move);
+            self.transposition_table.prefetch(self.chess_board.zobrist_hash());
+
             if self.chess_board.is_previous_player_king_in_check() {
                 self.process_backward_move();
                 continue;

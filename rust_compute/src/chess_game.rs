@@ -20,7 +20,7 @@ pub const MAX_DEPTH: i8 = 63;
 // termination signal to the other threads.
 
 // The other threads the single every 2048 executions
-pub const MAX_Q_PLY: i16 = 16;
+pub const MAX_Q_PLY: i16 = 24;
 
 pub const INFINITY: i16 = 32000;
 pub const MATE_VALUE: i16 = 30000;
@@ -124,7 +124,6 @@ impl ChessGame {
         let search_time_limit = search_time_limit.max(1);
         let cache_mb = recommended_cache_mb(thread_count, search_time_limit);
 
-        init_attack_tables();
         Self::init_with_hash(thread_count, cache_mb, search_time_limit)
     }
 

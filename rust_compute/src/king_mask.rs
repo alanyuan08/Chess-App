@@ -71,7 +71,8 @@ pub fn king_moves(
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
 ) {
-    let king_bitboard = chess_board.kings[player_index];
+    // White King = index 5, Black King = index 11
+    let king_bitboard = chess_board.pieces[player_index * 6 + 5];
     let king = king_bitboard.trailing_zeros() as u8;
     let king_attack_paths = KING_ATTACKS[king as usize];
     let attacker_idx = (player_index * 6) + (BoardPiece::WKING as usize);

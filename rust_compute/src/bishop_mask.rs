@@ -226,7 +226,8 @@ pub fn bishop_moves(
     only_tactical: bool,
     capture_history: &[[[i16; 13]; 64]; 13],
 ) {
-    let mut bishop_bitboard = chess_board.bishops[player_index];
+    // White Bishop = index 1, Black Bishop = index 7
+    let mut bishop_bitboard = chess_board.pieces[player_index * 6 + 1];
     let attacker_idx = (player_index * 6) + (BoardPiece::WBISHOP as usize);
     let attacker_val: i16 = 300;
 
