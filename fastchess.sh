@@ -22,9 +22,10 @@ pip install --upgrade pip
 pip install .
 
 # 4. Build the standalone native UCI binary
+PGO_PROFILE="$(pwd)/.pgo-data/merged.profdata"
 (
     cd rust_compute
-    PYO3_PYTHON="$(which python3)" RUSTFLAGS="-C target-cpu=native" cargo build --release --bin uci
+    PYO3_PYTHON="$(which python3)" RUSTFLAGS="-C target-cpu=native -C profile-use=$PGO_PROFILE" cargo build --release --bin uci
 )
 
 # 1. Shallow-clone Stockfish's official books repository

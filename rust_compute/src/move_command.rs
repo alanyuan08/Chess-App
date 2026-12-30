@@ -1,8 +1,3 @@
-use std::cell::UnsafeCell;
-
-pub(crate) struct AttackTable<const N: usize>(pub(crate) UnsafeCell<[u64; N]>);
-unsafe impl<const N: usize> Sync for AttackTable<N> {}
-
 #[derive(Debug, Clone, Copy)]
 #[repr(C)] // 6 Bytes
 pub struct ForwardMove {
@@ -54,25 +49,53 @@ impl PartialEq for ForwardMove {
 
 impl Eq for ForwardMove {}
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccState {
-    Dirty = 0,        // Needs incremental update from parent
-    Computed = 1,     // Accumulator at this ply is valid and ready
-    NeedsRefresh = 2, // King crossed a bucket; must full-refresh instead of incremental
+    Clean = 0,
+    Dirty = 1,
+    NeedsRefresh = 2,
 }
 
-impl AccState {
-    pub const fn is_computed(self) -> bool {
-        matches!(self, AccState::Computed)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct DualAccState(u8); // Bits 0..2 = White, Bits 2..4 = Black
+
+impl DualAccState {
+    pub const CLEAN: Self = Self::new(AccState::Clean, AccState::Clean);
+    pub const DIRTY: Self = Self::new(AccState::Dirty, AccState::Dirty);
+
+    #[inline(always)]
+    pub const fn new(white: AccState, black: AccState) -> Self {
+        Self((white as u8) | ((black as u8) << 2))
     }
 
-    pub const fn needs_refresh(self) -> bool {
-        matches!(self, AccState::NeedsRefresh)
+    #[inline(always)]
+    pub const fn white(self) -> AccState {
+        match self.0 & 0b11 {
+            0 => AccState::Clean,
+            1 => AccState::Dirty,
+            _ => AccState::NeedsRefresh,
+        }
     }
 
-    pub const fn is_dirty(self) -> bool {
-        matches!(self, AccState::Dirty)
+    #[inline(always)]
+    pub const fn black(self) -> AccState {
+        match (self.0 >> 2) & 0b11 {
+            0 => AccState::Clean,
+            1 => AccState::Dirty,
+            _ => AccState::NeedsRefresh,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn with_white(self, white: AccState) -> Self {
+        Self((self.0 & !0b0011) | (white as u8))
+    }
+
+    #[inline(always)]
+    pub const fn with_black(self, black: AccState) -> Self {
+        Self((self.0 & !0b1100) | ((black as u8) << 2))
     }
 }
 
@@ -87,9 +110,9 @@ pub struct UndoMove {
     pub prev_castle_rights: u8,
     pub prev_en_passant: u8,
 
-    pub packed_move_cap: u8, 
-    pub moved_piece: BoardPiece, 
-    pub acc_state: AccState,
+    pub packed_move_cap: u8,
+    pub moved_piece: BoardPiece,
+    pub acc_state: DualAccState,
 }
 
 impl UndoMove {
@@ -101,10 +124,10 @@ impl UndoMove {
         capture_sq: 0,
         prev_castle_rights: 0,
         prev_en_passant: 64,
-        
+
         packed_move_cap: (MoveFlag::NULL as u8) | ((BoardPiece::NONE as u8) << 4),
         moved_piece: BoardPiece::NONE,
-        acc_state: AccState::Dirty,
+        acc_state: DualAccState::CLEAN,
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -118,7 +141,7 @@ impl UndoMove {
         move_type: MoveFlag,
         captured_piece: BoardPiece,
         moved_piece: BoardPiece,
-        acc_state: AccState,
+        acc_state: DualAccState,
     ) -> Self {
         Self {
             prev_zobrist_hash,
@@ -133,22 +156,18 @@ impl UndoMove {
         }
     }
 
-    pub fn move_type(&self) -> MoveFlag {
-        // Safe because low 4 bits were constructed directly from a valid MoveFlag (0..=15)
-        unsafe { std::mem::transmute(self.packed_move_cap & 0x0F) }
+    pub const fn acc_state(&self) -> DualAccState {
+        self.acc_state
     }
 
-    pub fn captured_piece(&self) -> BoardPiece {
-        // Safe because high 4 bits were constructed directly from a valid BoardPiece (0..=12)
-        unsafe { std::mem::transmute(self.packed_move_cap >> 4) }
+    pub const fn move_type(&self) -> MoveFlag {
+        // SAFETY: Lower 4 bits of `packed_move_cap` are constructed from a valid `MoveFlag`.
+        unsafe { core::mem::transmute(self.packed_move_cap & 0x0F) }
     }
 
-    pub const fn is_acc_computed(&self) -> bool {
-        self.acc_state.is_computed()
-    }
-
-    pub const fn needs_acc_refresh(&self) -> bool {
-        self.acc_state.needs_refresh()
+    pub const fn captured_piece(&self) -> BoardPiece {
+        // SAFETY: Upper 4 bits of `packed_move_cap` are constructed from a valid `BoardPiece`.
+        unsafe { core::mem::transmute((self.packed_move_cap >> 4) & 0x0F) }
     }
 }
 

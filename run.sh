@@ -15,7 +15,7 @@ pip install .
 PGO_PROFILE="$(pwd)/.pgo-data/merged.profdata"
 
 if [ -f "$PGO_PROFILE" ]; then
-    echo "Using PGO profile data from $PGO_PROFILE..."
+    echo "Using PGO profile data from $PGO_PROFILE..." 
     RUSTFLAGS="-C target-cpu=native -C profile-use=$PGO_PROFILE" maturin develop --release
 else
     echo "No PGO profile found. Building standard native release..."

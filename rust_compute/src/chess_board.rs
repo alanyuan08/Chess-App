@@ -5,6 +5,7 @@ use crate::pawn_mask::*;
 use crate::rook_mask::*;
 use crate::queen_mask::*;
 use crate::move_command::*;
+use crate::move_picker::*;
 use crate::zobrist_hash::*;
 use crate::nnue_network::*;
 use crate::board_accumlator::*;
@@ -405,93 +406,282 @@ impl ChessBoard {
 
     // Generate Pseudo-Moves - Only Validate King Safety for Castle / King Movement
     #[allow(clippy::too_many_arguments)]
-    pub fn generate_moves(
-        &mut self,
-        gen_moves: &mut ArrayVec<ForwardMove, 128>,
-        pv_move_hint: ForwardMove,
-        tt_move: ForwardMove,
-        ply_idx: i16,
-        killer_move_table: &[[ForwardMove; 2]; 64],
+    pub fn generate_stage_moves(
+        &self,
+        gen_moves: &mut ArrayVec<ForwardMove, 256>,
+        mode: MoveGenMode,
         butterfly_history: &[[[i16; 64]; 64]; 2],
         capture_history: &[[[i16; 13]; 64]; 13],
         cont_1ply: &[[i16; 64]; 13],
         cont_2ply: &[[i16; 64]; 13],
-        only_tactical: bool,
     ) {
-        let player_index = self.player_index(self.active_player);
-        let opp_index = self.player_index(self.opponent_player());
+        let player_index = self.player_index(self.active_player) & 1;
+        let opp_index = self.player_index(self.opponent_player()) & 1;
 
-        // Generate Moves
-        king_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
-        knight_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
-        rook_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
-        bishop_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history,);
-        queen_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
+        // Pass `mode` into your piece generators:
+        // - `OnlyTactical`: skips `if mode != MoveGenMode::OnlyTactical` quiet loops
+        // - `OnlyQuiets`: skips capture loops!
+        king_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+        knight_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+        rook_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+        bishop_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+        queen_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
 
         match self.active_player {
-            Side::WHITE => {
-                white_pawn_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
-            }
-            Side::BLACK => {
-                black_pawn_moves(self, player_index, opp_index, gen_moves, only_tactical, capture_history);
-            }
+            Side::WHITE => white_pawn_moves(self, player_index, opp_index, gen_moves, mode, capture_history),
+            Side::BLACK => black_pawn_moves(self, player_index, opp_index, gen_moves, mode, capture_history),
             Side::NONE => {}
         }
 
-        let has_tt = tt_move.move_type != MoveFlag::NULL;
-        let has_pv = pv_move_hint.move_type != MoveFlag::NULL && (!has_tt || pv_move_hint != tt_move);
+        // Only score history when generating quiet moves
+        if mode != MoveGenMode::OnlyTactical {
+            let side_history = &butterfly_history[player_index];
 
-        // 2. Fast path for Quiescence Search (`only_tactical == true`):
-        // No killers and no quiet moves exist in `gen_moves`—only check TT/PV overrides!
-        if only_tactical {
-            if has_tt || has_pv {
-                for m in gen_moves.iter_mut() {
-                    if has_tt && *m == tt_move {
-                        m.pv_score = 32_000;
-                    } else if has_pv && *m == pv_move_hint {
-                        m.pv_score = 28_000;
+            for m in gen_moves.iter_mut() {
+                if m.is_quiet() {
+                    let start_sq = (m.start_sq & 63) as usize;
+                    let end_sq = (m.end_sq & 63) as usize;
+                    let mover = self.mailbox_piece(m.start_sq) as usize;
+
+                    debug_assert!(mover < 13);
+                    unsafe {
+                        let total = *side_history.get_unchecked(start_sq).get_unchecked(end_sq) as i32
+                            + *cont_1ply.get_unchecked(mover).get_unchecked(end_sq) as i32
+                            + *cont_2ply.get_unchecked(mover).get_unchecked(end_sq) as i32;
+
+                        m.pv_score = (total >> 2) as i16;
                     }
                 }
             }
-            return;
+        }
+    }
+
+    pub fn generate_qsearch_moves(
+        &self,
+        gen_moves: &mut ArrayVec<ForwardMove, 256>,
+        mode: MoveGenMode,
+        capture_history: &[[[i16; 13]; 64]; 13],
+    ) {
+        let player_index = self.player_index(self.active_player) & 1;
+        let opp_index = self.player_index(self.opponent_player()) & 1;
+
+        king_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+        knight_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+        rook_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+        bishop_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+        queen_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+
+        match self.active_player {
+            Side::WHITE => {
+                white_pawn_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+            }
+            Side::BLACK => {
+                black_pawn_moves(self, player_index, opp_index, gen_moves, mode, capture_history);
+            }
+            Side::NONE => {}
+        }
+    }
+
+    pub fn is_pseudo_legal(&self, mv: ForwardMove) -> bool {
+        if mv.move_type == MoveFlag::NULL {
+            return false;
         }
 
-        // 3. Main Search Scoring: Resolve unique killers once outside the loop
-        let k0 = killer_move_table[(ply_idx as usize) & 63][0];
-        let k1 = killer_move_table[(ply_idx as usize) & 63][1];
+        let start_sq = mv.start_sq as usize;
+        let end_sq = mv.end_sq as usize;
+        let capture_sq = mv.capture_sq as usize;
+        if start_sq >= 64 || end_sq >= 64 || capture_sq >= 64 || start_sq == end_sq {
+            return false;
+        }
 
-        let has_k0 = k0.move_type != MoveFlag::NULL
-            && (!has_tt || k0 != tt_move)
-            && (!has_pv || k0 != pv_move_hint);
-        let has_k1 = k1.move_type != MoveFlag::NULL
-            && (!has_tt || k1 != tt_move)
-            && (!has_pv || k1 != pv_move_hint)
-            && (!has_k0 || k1 != k0);
+        let player_idx = self.player_index(self.active_player) & 1;
+        let mover = self.mailbox[start_sq];
+        if mover == BoardPiece::NONE || piece_player(mover) != player_idx {
+            return false; // No friendly piece on start_sq
+        }
 
-        let side_history = &butterfly_history[player_index];
+        let end_bb = 1u64 << end_sq;
+        let friendly = self.all_pieces[player_idx];
+        if (friendly & end_bb) != 0 {
+            return false; // Cannot land on own piece
+        }
 
-        for m in gen_moves.iter_mut() {
-            // Priority overrides (TT > PV > Killer 0 > Killer 1)
-            if has_tt && *m == tt_move {
-                m.pv_score = 32_000;
-            } else if has_pv && *m == pv_move_hint {
-                m.pv_score = 28_000;
-            } else if has_k0 && *m == k0 {
-                m.pv_score = 500;
-            } else if has_k1 && *m == k1 {
-                m.pv_score = 400;
-            } else if m.is_quiet() {
-                // Unmatched quiet moves: combine Butterfly + 1-ply + 2-ply history
-                let start_sq = m.start_sq as usize;
-                let end_sq = m.end_sq as usize;
-                let mover = self.mailbox_piece(m.start_sq) as usize;
+        let victim = self.mailbox[capture_sq];
+        let is_promo = matches!(
+            mv.move_type,
+            MoveFlag::PROMOTIONQUEEN
+                | MoveFlag::PROMOTIONROOK
+                | MoveFlag::PROMOTIONBISHOP
+                | MoveFlag::PROMOTIONKNIGHT
+        );
 
-                let total = side_history[start_sq][end_sq] as i32
-                    + cont_1ply[mover][end_sq] as i32
-                    + cont_2ply[mover][end_sq] as i32;
-
-                m.pv_score = (total >> 2) as i16;
+        // Verify capture square state matches move flag
+        match mv.move_type {
+            MoveFlag::ENPASSANT => {
+                if self.en_passant != mv.end_sq {
+                    return false;
+                }
+                let expected_victim = if self.active_player == Side::WHITE {
+                    BoardPiece::BPAWN
+                } else {
+                    BoardPiece::WPAWN
+                };
+                if victim != expected_victim || self.mailbox[end_sq] != BoardPiece::NONE {
+                    return false;
+                }
             }
+            MoveFlag::CAPTURE => {
+                if capture_sq != end_sq
+                    || victim == BoardPiece::NONE
+                    || piece_player(victim) == player_idx
+                {
+                    return false;
+                }
+            }
+            MoveFlag::PROMOTIONQUEEN
+            | MoveFlag::PROMOTIONROOK
+            | MoveFlag::PROMOTIONBISHOP
+            | MoveFlag::PROMOTIONKNIGHT => {
+                if capture_sq != end_sq {
+                    return false;
+                }
+                if victim != BoardPiece::NONE && piece_player(victim) == player_idx {
+                    return false;
+                }
+            }
+            MoveFlag::MOVE
+            | MoveFlag::PAWNOPENMOVE
+            | MoveFlag::KINGSIDECASTLE
+            | MoveFlag::QUEENSIDECASTLE => {
+                if capture_sq != end_sq || victim != BoardPiece::NONE {
+                    return false;
+                }
+            }
+            MoveFlag::NULL => return false,
+        }
+
+        // Piece-specific movement geometry & path clearance
+        match mover {
+            BoardPiece::WPAWN => {
+                let diff = end_sq as i8 - start_sq as i8;
+                let rank = start_sq / 8;
+                match mv.move_type {
+                    MoveFlag::MOVE => diff == 8 && rank < 6 && victim == BoardPiece::NONE,
+                    MoveFlag::PAWNOPENMOVE => {
+                        diff == 16
+                            && rank == 1
+                            && self.mailbox[start_sq + 8] == BoardPiece::NONE
+                            && victim == BoardPiece::NONE
+                    }
+                    MoveFlag::CAPTURE | MoveFlag::ENPASSANT => {
+                        rank < 6
+                            && ((diff == 7 && (start_sq & 7) != 0)
+                                || (diff == 9 && (start_sq & 7) != 7))
+                    }
+                    MoveFlag::PROMOTIONQUEEN
+                    | MoveFlag::PROMOTIONROOK
+                    | MoveFlag::PROMOTIONBISHOP
+                    | MoveFlag::PROMOTIONKNIGHT => {
+                        if rank != 6 {
+                            return false;
+                        }
+                        if victim == BoardPiece::NONE {
+                            diff == 8
+                        } else {
+                            (diff == 7 && (start_sq & 7) != 0)
+                                || (diff == 9 && (start_sq & 7) != 7)
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            BoardPiece::BPAWN => {
+                let diff = end_sq as i8 - start_sq as i8;
+                let rank = start_sq / 8;
+                match mv.move_type {
+                    MoveFlag::MOVE => diff == -8 && rank > 1 && victim == BoardPiece::NONE,
+                    MoveFlag::PAWNOPENMOVE => {
+                        diff == -16
+                            && rank == 6
+                            && self.mailbox[start_sq - 8] == BoardPiece::NONE
+                            && victim == BoardPiece::NONE
+                    }
+                    MoveFlag::CAPTURE | MoveFlag::ENPASSANT => {
+                        rank > 1
+                            && ((diff == -9 && (start_sq & 7) != 0)
+                                || (diff == -7 && (start_sq & 7) != 7))
+                    }
+                    MoveFlag::PROMOTIONQUEEN
+                    | MoveFlag::PROMOTIONROOK
+                    | MoveFlag::PROMOTIONBISHOP
+                    | MoveFlag::PROMOTIONKNIGHT => {
+                        if rank != 1 {
+                            return false;
+                        }
+                        if victim == BoardPiece::NONE {
+                            diff == -8
+                        } else {
+                            (diff == -9 && (start_sq & 7) != 0)
+                                || (diff == -7 && (start_sq & 7) != 7)
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            BoardPiece::WKNIGHT | BoardPiece::BKNIGHT => {
+                matches!(mv.move_type, MoveFlag::MOVE | MoveFlag::CAPTURE)
+                    && !is_promo
+                    && (KNIGHT_ATTACKS[start_sq] & end_bb) != 0
+            }
+            BoardPiece::WBISHOP | BoardPiece::BBISHOP => {
+                matches!(mv.move_type, MoveFlag::MOVE | MoveFlag::CAPTURE)
+                    && !is_promo
+                    && (bishop_attack_paths(mv.start_sq, self.occupied) & end_bb) != 0
+            }
+            BoardPiece::WROOK | BoardPiece::BROOK => {
+                matches!(mv.move_type, MoveFlag::MOVE | MoveFlag::CAPTURE)
+                    && !is_promo
+                    && (rook_attack_paths(mv.start_sq, self.occupied) & end_bb) != 0
+            }
+            BoardPiece::WQUEEN | BoardPiece::BQUEEN => {
+                matches!(mv.move_type, MoveFlag::MOVE | MoveFlag::CAPTURE)
+                    && !is_promo
+                    && ((rook_attack_paths(mv.start_sq, self.occupied)
+                        | bishop_attack_paths(mv.start_sq, self.occupied))
+                        & end_bb)
+                        != 0
+            }
+            BoardPiece::WKING | BoardPiece::BKING => match mv.move_type {
+                MoveFlag::KINGSIDECASTLE => {
+                    let (expected_start, expected_end, flag, empty, safe) =
+                        if self.active_player == Side::WHITE {
+                            (4, 6, WHITE_KINGSIDE, WHITE_KINGSIDE_MOVE_PATH, WHITE_KINGSIDE_PATH)
+                        } else {
+                            (60, 62, BLACK_KINGSIDE, BLACK_KINGSIDE_MOVE_PATH, BLACK_KINGSIDE_PATH)
+                        };
+                    start_sq == expected_start
+                        && end_sq == expected_end
+                        && (self.castling_rights & flag) != 0
+                        && (empty & self.occupied) == 0
+                        && (safe & self.compute_attack_targets(self.opponent_player())) == 0
+                }
+                MoveFlag::QUEENSIDECASTLE => {
+                    let (expected_start, expected_end, flag, empty, safe) =
+                        if self.active_player == Side::WHITE {
+                            (4, 2, WHITE_QUEENSIDE, WHITE_QUEENSIDE_MOVE_PATH, WHITE_QUEENSIDE_PATH)
+                        } else {
+                            (60, 58, BLACK_QUEENSIDE, BLACK_QUEENSIDE_MOVE_PATH, BLACK_QUEENSIDE_PATH)
+                        };
+                    start_sq == expected_start
+                        && end_sq == expected_end
+                        && (self.castling_rights & flag) != 0
+                        && (empty & self.occupied) == 0
+                        && (safe & self.compute_attack_targets(self.opponent_player())) == 0
+                }
+                MoveFlag::MOVE | MoveFlag::CAPTURE => (KING_ATTACKS[start_sq] & end_bb) != 0,
+                _ => false,
+            },
+            BoardPiece::NONE => false,
         }
     }
 
@@ -567,17 +757,15 @@ impl ChessBoard {
         (KING_BUCKET_MAP[lookup_sq as usize], is_mirrored)
     }
 
-    pub fn does_move_cross_king_bucket(&self, forward_move: ForwardMove) -> bool {
-        let move_piece = self.mailbox_piece(forward_move.start_sq);
-        let is_wking = move_piece == BoardPiece::WKING;
-        let is_bking = move_piece == BoardPiece::BKING;
+    pub fn does_move_cross_king_bucket(moved_piece: BoardPiece, forward_move: ForwardMove) -> bool {
+        let is_wking = moved_piece == BoardPiece::WKING;
+        let is_bking = moved_piece == BoardPiece::BKING;
 
-        // Only King moves can ever alter a king bucket or horizontal mirror line
         (is_wking || is_bking) && {
             let is_black = is_bking;
-            let (before, after) = Self::get_normalized_king_state(forward_move.start_sq, is_black);
-            let (next_bucket, next_mirror) = Self::get_normalized_king_state(forward_move.end_sq, is_black);
-            (before != next_bucket) || (after != next_mirror)
+            let (before_bucket, before_mirror) = Self::get_normalized_king_state(forward_move.start_sq, is_black);
+            let (after_bucket, after_mirror) = Self::get_normalized_king_state(forward_move.end_sq, is_black);
+            (before_bucket != after_bucket) || (before_mirror != after_mirror)
         }
     }
 
@@ -890,116 +1078,109 @@ impl ChessBoard {
         );
     }
 
-    // Create from Scratch
-    pub fn create_accumulator_from_scratch(&mut self, accumulators: &mut AccumulatorHistory) {
-        // 1. Retrieve raw bitboard king squares for coordinate mapping references
+    fn accumulate_features(
+        weights: &[[i16; HIDDEN_SIZE]; NUM_FEATURES],
+        indices: &[usize],
+        target: &mut [i16; HIDDEN_SIZE],
+    ) {
+        target.fill(0);
+
+        for &feat_idx in indices {
+            debug_assert!(feat_idx < NUM_FEATURES);
+            // SAFETY: `get_feature_index` and `CASTLING_BASE + offset` stay within `0..NUM_FEATURES`.
+            let row = unsafe { weights.get_unchecked(feat_idx) };
+
+            for i in 0..HIDDEN_SIZE {
+                target[i] = target[i].wrapping_add(row[i]);
+            }
+        }
+    }
+
+    /// Recomputes ONLY the White perspective accumulator from scratch into `accumulators.moves[self.ply].white`.
+    pub fn refresh_white_accumulator(&self, accumulators: &mut AccumulatorHistory) {
         let w_king_bb = self.pieces[5];
-        let b_king_bb = self.pieces[11];
-
         let w_king_sq = w_king_bb.trailing_zeros() as u8;
-        let b_king_sq = b_king_bb.trailing_zeros() as u8;
 
-        // Grab current accumulator frame using explicit slice indexing
-        let current_frame = &mut accumulators.moves[self.ply];
-        let target_white: &mut [i16; 256] = &mut current_frame.white;
-        let target_black: &mut [i16; 256] = &mut current_frame.black;
-
-        // Reset accumulation tracks to a perfectly clean, quiet baseline
-        target_white.fill(0);
-        target_black.fill(0);
-
-        // =========================================================================
-        // --- EXTRACTION MATRIX VIA self.all_pieces ---
-        // White tracks all non-king White pieces + ALL Black pieces.
-        // Black tracks all non-king Black pieces + ALL White pieces.
-        // =========================================================================
         let white_occupied = self.all_pieces[Side::WHITE as usize];
         let black_occupied = self.all_pieces[Side::BLACK as usize];
+        let mut pieces_bb = (white_occupied & !w_king_bb) | black_occupied;
 
-        let mut white_pieces_bitboard = (white_occupied & !w_king_bb) | black_occupied;
-        let mut black_pieces_bitboard = (black_occupied & !b_king_bb) | white_occupied;
+        let mut indices = [0usize; 35];
+        let mut count = 0;
 
-        // Allocate local index collector arrays matching your exact 35 token ceiling
-        let mut white_indices = [0usize; 35];
-        let mut black_indices = [0usize; 35];
-        let mut w_count = 0;
-        let mut b_count = 0;
+        while pieces_bb != 0 {
+            let sq = pieces_bb.trailing_zeros() as u8;
+            let piece = self.mailbox[(sq & 63) as usize];
 
-        // Pass 1: Gather White Perspective Positional Features
-        while white_pieces_bitboard != 0 {
-            let sq = white_pieces_bitboard.trailing_zeros() as u8;
-            let piece = self.mailbox[sq as usize];
+            debug_assert!(count < 35);
+            indices[count] = get_feature_index(w_king_sq, piece, sq, false);
+            count += 1;
 
-            let w_idx = get_feature_index(w_king_sq, piece, sq, false);
-            white_indices[w_count] = w_idx;
-            w_count += 1;
-            
-            white_pieces_bitboard &= white_pieces_bitboard - 1;
+            pieces_bb &= pieces_bb - 1;
         }
 
-        // Pass 2: Gather Black Perspective Positional Features
-        while black_pieces_bitboard != 0 {
-            let sq = black_pieces_bitboard.trailing_zeros() as u8;
-            let piece = self.mailbox[sq as usize];
-
-            let b_idx = get_feature_index(b_king_sq, piece, sq, true);
-            black_indices[b_count] = b_idx;
-            b_count += 1;
-            
-            black_pieces_bitboard &= black_pieces_bitboard - 1;
-        }
-
-        // =========================================================================
-        // --- ADD GLOBAL CASTLING RIGHTS TO THE INDEX TRACKS (Indices 22528-22531) ---
-        // =========================================================================
-        let raw_rights = self.castling_rights & 0x0F; // bit 0=wK, 1=wQ, 2=bK, 3=bQ
-
-        // Horizontal king-file mirroring flags (oriented via ^ 56 for Black so files A..H stay consistent)
+        // Add global castling rights (White perspective: [wK, wQ, bK, bQ] mirrored by mirror_w)
+        let raw_rights = self.castling_rights & 0x0F;
         let mirror_w = ((w_king_sq & 7) >= 4) as u8;
-        let mirror_b = (((b_king_sq ^ 56) & 7) >= 4) as u8;
+        let diff = ((raw_rights ^ (raw_rights >> 1)) & 0b0101) * mirror_w;
+        let mut w_rights = raw_rights ^ (diff | (diff << 1));
 
-        // Swaps BOTH bit 0<->1 (own K/Q) AND bit 2<->3 (enemy K/Q) when mirror == 1
-        let swap_kq = |rights: u8, mirror: u8| -> u8 {
-            let diff = ((rights ^ (rights >> 1)) & 0b0101) * mirror;
-            rights ^ (diff | (diff << 1))
-        };
-
-        // White Perspective Castling Loop: [wK, wQ, bK, bQ] mirrored by mirror_w
-        let mut w_rights = swap_kq(raw_rights, mirror_w);
-        while w_rights != 0 && w_count < 35 {
+        while w_rights != 0 && count < 35 {
             let offset = w_rights.trailing_zeros() as usize;
-            white_indices[w_count] = CASTLING_BASE + offset;
-            w_count += 1;
+            indices[count] = CASTLING_BASE + offset;
+            count += 1;
             w_rights &= w_rights - 1;
         }
 
-        // Black Perspective Castling Loop: [bK, bQ, wK, wQ] mirrored by mirror_b
+        let target_white = &mut accumulators.moves[self.ply].white;
+        Self::accumulate_features(&self.nnue_network.l1_weights, &indices[..count], target_white);
+    }
+
+    /// Recomputes ONLY the Black perspective accumulator from scratch into `accumulators.moves[self.ply].black`.
+    pub fn refresh_black_accumulator(&self, accumulators: &mut AccumulatorHistory) {
+        let b_king_bb = self.pieces[11];
+        let b_king_sq = b_king_bb.trailing_zeros() as u8;
+
+        let white_occupied = self.all_pieces[Side::WHITE as usize];
+        let black_occupied = self.all_pieces[Side::BLACK as usize];
+        let mut pieces_bb = (black_occupied & !b_king_bb) | white_occupied;
+
+        let mut indices = [0usize; 35];
+        let mut count = 0;
+
+        while pieces_bb != 0 {
+            let sq = pieces_bb.trailing_zeros() as u8;
+            let piece = self.mailbox[(sq & 63) as usize];
+
+            debug_assert!(count < 35);
+            indices[count] = get_feature_index(b_king_sq, piece, sq, true);
+            count += 1;
+
+            pieces_bb &= pieces_bb - 1;
+        }
+
+        // Add global castling rights (Black perspective: [bK, bQ, wK, wQ] mirrored by mirror_b)
+        let raw_rights = self.castling_rights & 0x0F;
+        let mirror_b = (((b_king_sq ^ 56) & 7) >= 4) as u8;
         let b_base_rights = ((raw_rights >> 2) | (raw_rights << 2)) & 0x0F;
-        let mut b_rights = swap_kq(b_base_rights, mirror_b);
-        while b_rights != 0 && b_count < 35 {
+        let diff = ((b_base_rights ^ (b_base_rights >> 1)) & 0b0101) * mirror_b;
+        let mut b_rights = b_base_rights ^ (diff | (diff << 1));
+
+        while b_rights != 0 && count < 35 {
             let offset = b_rights.trailing_zeros() as usize;
-            black_indices[b_count] = CASTLING_BASE + offset;
-            b_count += 1;
+            indices[count] = CASTLING_BASE + offset;
+            count += 1;
             b_rights &= b_rights - 1;
         }
 
-        let weights = &self.nnue_network.l1_weights;
+        let target_black = &mut accumulators.moves[self.ply].black;
+        Self::accumulate_features(&self.nnue_network.l1_weights, &indices[..count], target_black);
+    }
 
-        // Loop 1: Process White Perspective Completely
-        for idx in 0..w_count {
-            let w_row = &weights[white_indices[idx]];
-            for i in 0..256 {
-                target_white[i] = target_white[i].wrapping_add(w_row[i]);
-            }
-        }
-
-        // Loop 2: Process Black Perspective Completely
-        for idx in 0..b_count {
-            let b_row = &weights[black_indices[idx]];
-            for i in 0..256 {
-                target_black[i] = target_black[i].wrapping_add(b_row[i]);
-            }
-        }
+    // Initializes both perspectives at the root position (`self.ply == 0`).
+    pub fn create_accumulator_from_scratch(&self, accumulators: &mut AccumulatorHistory) {
+        self.refresh_white_accumulator(accumulators);
+        self.refresh_black_accumulator(accumulators);
     }
 
     pub fn evaluate(
@@ -1010,31 +1191,63 @@ impl ChessBoard {
     ) -> i16 {
         let ply = self.ply;
 
-        // --- TRUE LAZY BACKFILL: Materialize accumulator only when evaluate() is actually called ---
-        if ply > 0 && !history[ply - 1].is_acc_computed() {
-            // 1. Walk backward to find the nearest computed ancestor or a full-refresh boundary
-            let mut curr = ply - 1;
-            while curr > 0
-                && !history[curr - 1].is_acc_computed()
-                && !history[curr].needs_acc_refresh()
-            {
-                curr -= 1;
+        // --- TRUE LAZY BACKFILL: Materialize White & Black accumulators independently ---
+        if ply > 0 {
+            let latest = history[ply - 1].acc_state;
+
+            // 1. Materialize White Perspective if not yet Clean/Computed
+            if latest.white() != AccState::Clean {
+                let mut curr = ply - 1;
+                while curr > 0
+                    && history[curr - 1].acc_state.white() != AccState::Clean
+                    && history[curr].acc_state.white() != AccState::NeedsRefresh
+                {
+                    curr -= 1;
+                }
+
+                if history[curr].acc_state.white() == AccState::NeedsRefresh {
+                    // White king crossed a bucket/mirror line: refresh White perspective directly at `ply`
+                    self.refresh_white_accumulator(accumulators);
+                    history[ply - 1].acc_state = history[ply - 1].acc_state.with_white(AccState::Clean);
+                } else {
+                    // Step forward from `curr..ply`, applying pending incremental deltas to White only
+                    for step in curr..ply {
+                        let undo = history[step];
+                        if undo.move_type() == MoveFlag::NULL {
+                            accumulators.moves[step + 1].white = accumulators.moves[step].white;
+                        } else {
+                            self.apply_white_incremental_delta(accumulators, step, undo);
+                        }
+                        history[step].acc_state = history[step].acc_state.with_white(AccState::Clean);
+                    }
+                }
             }
 
-            if history[curr].needs_acc_refresh() {
-                // A king crossed a bucket somewhere along this branch: full refresh directly into `ply`
-                self.create_accumulator_from_scratch(accumulators);
-                history[ply - 1].acc_state = AccState::Computed;
-            } else {
-                // 2. Step forward from `curr..ply`, applying pending incremental deltas
-                for step in curr..ply {
-                    let undo = history[step];
-                    if undo.move_type() == MoveFlag::NULL {
-                        accumulators.moves[step + 1] = accumulators.moves[step];
-                    } else {
-                        self.apply_incremental_delta(accumulators, step, undo);
+            // 2. Materialize Black Perspective if not yet Clean/Computed
+            if latest.black() != AccState::Clean {
+                let mut curr = ply - 1;
+                while curr > 0
+                    && history[curr - 1].acc_state.black() != AccState::Clean
+                    && history[curr].acc_state.black() != AccState::NeedsRefresh
+                {
+                    curr -= 1;
+                }
+
+                if history[curr].acc_state.black() == AccState::NeedsRefresh {
+                    // Black king crossed a bucket/mirror line: refresh Black perspective directly at `ply`
+                    self.refresh_black_accumulator(accumulators);
+                    history[ply - 1].acc_state = history[ply - 1].acc_state.with_black(AccState::Clean);
+                } else {
+                    // Step forward from `curr..ply`, applying pending incremental deltas to Black only
+                    for step in curr..ply {
+                        let undo = history[step];
+                        if undo.move_type() == MoveFlag::NULL {
+                            accumulators.moves[step + 1].black = accumulators.moves[step].black;
+                        } else {
+                            self.apply_black_incremental_delta(accumulators, step, undo);
+                        }
+                        history[step].acc_state = history[step].acc_state.with_black(AccState::Clean);
                     }
-                    history[step].acc_state = AccState::Computed;
                 }
             }
         }
@@ -1050,63 +1263,15 @@ impl ChessBoard {
             Side::NONE => panic!("Invalid Game State: active_player cannot be Side::NONE during NNUE accumulator fetching!"),
         };
 
-        // --- STEP 0: ACCUMULATOR MAPPING (Scale: 128 -> 1.0 == 127) ---
-        let (l2_act, l2_opp) = buffer.l2_inputs.split_at_mut(256);
-        for i in 0..256 {
-            l2_act[i] = active_acc[i].clamp(0, 127) as i8;
-        }
-        for i in 0..256 {
-            l2_opp[i] = opp_acc[i].clamp(0, 127) as i8;
-        }
-
-        let l2_inputs = &mut buffer.l2_inputs;
-
-        // --- STEP 2: HIDDEN LAYER 2 (512 -> 32) | 128 * 64 = 8192 -> >> 6 == 128 ---
-        let l3_inputs = &mut buffer.l3_inputs;
-        let l2_weights = &self.nnue_network.l2_weights;
-        let l2_biases = &self.nnue_network.l2_biases;
-
-        for neuron in 0..32 {
-            let weights = &l2_weights[neuron];
-            let mut sum = l2_biases[neuron];
-
-            for i in 0..512 {
-                sum += (l2_inputs[i] as i32) * (weights[i] as i32);
-            }
-
-            l3_inputs[neuron] = (sum >> 6).clamp(0, 127) as i8;
-        }
-
-        // --- STEP 3: HIDDEN LAYER 3 (32 -> 32) | 128 * 64 = 8192 -> >> 6 == 128 ---
-        let l4_inputs = &mut buffer.l4_inputs;
-        let l3_weights = &self.nnue_network.l3_weights;
-        let l3_biases = &self.nnue_network.l3_biases;
-
-        for neuron in 0..32 {
-            let weights = &l3_weights[neuron];
-            let mut sum = l3_biases[neuron];
-
-            for i in 0..32 {
-                sum += (l3_inputs[i] as i32) * (weights[i] as i32);
-            }
-
-            l4_inputs[neuron] = (sum >> 6).clamp(0, 127) as i8;
-        }
-
-        // --- STEP 4: OUTPUT LAYER (32 -> 1) | 128 * 64 = 8192 ---
-        let out_weights = &self.nnue_network.output_weights;
-        let mut final_sum = self.nnue_network.output_bias;
-
-        for i in 0..32 {
-            final_sum += (l4_inputs[i] as i32) * (out_weights[i] as i32);
-        }
-
-        // --- STEP 5: FINAL CENTIPAWN OUTPUT SCALING & SHIFT (÷ 8192 * 360) ---
-        ((final_sum * 360) >> 13) as i16
+        // --- SINGLE-STAGE BUCKETED FORWARD PASS (NEON / AVX2 / Scalar) ---
+        // Selects bucket `0..=7` via `self.occupied.count_ones()`, computes the fused
+        // CReLU/SCReLU dot product across all 2048 neurons, and returns centipawns (`>> 10`).
+        self.nnue_network
+            .evaluate_forward(active_acc, opp_acc, self.occupied)
     }
 
-    // Progresses the network forward incrementally during move making
-    pub fn apply_incremental_delta(
+    /// Incrementally advances ONLY the White perspective accumulator from `step` to `step + 1`.
+    pub fn apply_white_incremental_delta(
         &self,
         accumulators: &mut AccumulatorHistory,
         step: usize,
@@ -1115,13 +1280,14 @@ impl ChessBoard {
         let move_piece = undo.moved_piece;
         let move_type = undo.move_type();
         let captured_piece = undo.captured_piece();
-        let moving_side = piece_player(move_piece);
+        let moving_side = piece_player(move_piece) & 1;
 
-        // King squares are guaranteed unchanged along any non-refresh `Dirty` chain
-        let w_king_sq = self.pieces[5].trailing_zeros() as u8;
-        let b_king_sq = self.pieces[11].trailing_zeros() as u8;
+        let w_king_sq = if move_piece == BoardPiece::WKING {
+            undo.end_sq
+        } else {
+            self.pieces[5].trailing_zeros() as u8
+        };
 
-        // 1. Resolve target piece (handles promotions)
         let added_piece = match move_type {
             MoveFlag::PROMOTIONQUEEN  => [BoardPiece::WQUEEN,  BoardPiece::BQUEEN][moving_side],
             MoveFlag::PROMOTIONROOK   => [BoardPiece::WROOK,   BoardPiece::BROOK][moving_side],
@@ -1130,19 +1296,12 @@ impl ChessBoard {
             _ => move_piece,
         };
 
-        // 2. Split accumulator history into read-only parent (step) and mutable child (step + 1)
         let (left, right) = accumulators.moves.split_at_mut(step + 1);
-        let prev_acc = &left[step];
-        let curr_acc = &mut right[0];
-
-        let curr_white = &mut curr_acc.white;
-        let curr_black = &mut curr_acc.black;
-        let prev_white = &prev_acc.white;
-        let prev_black = &prev_acc.black;
-
+        let prev_white = &left[step].white;
+        let curr_white = &mut right[0].white;
         let weights = &self.nnue_network.l1_weights;
 
-        // 3. Fused Copy + Moving Piece + Capture Delta (Single Pass per Perspective)
+        // 1. Fused Copy + Moving Piece + Capture Delta (1024 i16 neurons -> auto-vectorized NEON/AVX2)
         if move_piece == BoardPiece::WKING {
             curr_white.copy_from_slice(prev_white);
         } else {
@@ -1151,41 +1310,20 @@ impl ChessBoard {
 
             if captured_piece != BoardPiece::NONE {
                 let w_cap = &weights[get_feature_index(w_king_sq, captured_piece, undo.capture_sq, false)];
-                for i in 0..256 {
+                for i in 0..HIDDEN_SIZE {
                     curr_white[i] = prev_white[i]
                         .wrapping_add(w_add[i])
                         .wrapping_sub(w_rem[i])
                         .wrapping_sub(w_cap[i]);
                 }
             } else {
-                for i in 0..256 {
+                for i in 0..HIDDEN_SIZE {
                     curr_white[i] = prev_white[i].wrapping_add(w_add[i]).wrapping_sub(w_rem[i]);
                 }
             }
         }
 
-        if move_piece == BoardPiece::BKING {
-            curr_black.copy_from_slice(prev_black);
-        } else {
-            let b_rem = &weights[get_feature_index(b_king_sq, move_piece, undo.start_sq, true)];
-            let b_add = &weights[get_feature_index(b_king_sq, added_piece, undo.end_sq, true)];
-
-            if captured_piece != BoardPiece::NONE {
-                let b_cap = &weights[get_feature_index(b_king_sq, captured_piece, undo.capture_sq, true)];
-                for i in 0..256 {
-                    curr_black[i] = prev_black[i]
-                        .wrapping_add(b_add[i])
-                        .wrapping_sub(b_rem[i])
-                        .wrapping_sub(b_cap[i]);
-                }
-            } else {
-                for i in 0..256 {
-                    curr_black[i] = prev_black[i].wrapping_add(b_add[i]).wrapping_sub(b_rem[i]);
-                }
-            }
-        }
-
-        // 4. Castling Rook Delta (if castling stays within the same king bucket)
+        // 2. Castling Rook Delta
         if move_type == MoveFlag::KINGSIDECASTLE || move_type == MoveFlag::QUEENSIDECASTLE {
             let (rook_piece, rook_from, rook_to) = match (moving_side, move_type) {
                 (0, MoveFlag::KINGSIDECASTLE)  => (BoardPiece::WROOK, undo.start_sq + 3, undo.start_sq + 1),
@@ -1197,16 +1335,13 @@ impl ChessBoard {
 
             let w_r_rem = &weights[get_feature_index(w_king_sq, rook_piece, rook_from, false)];
             let w_r_add = &weights[get_feature_index(w_king_sq, rook_piece, rook_to, false)];
-            let b_r_rem = &weights[get_feature_index(b_king_sq, rook_piece, rook_from, true)];
-            let b_r_add = &weights[get_feature_index(b_king_sq, rook_piece, rook_to, true)];
 
-            for i in 0..256 {
+            for i in 0..HIDDEN_SIZE {
                 curr_white[i] = curr_white[i].wrapping_add(w_r_add[i]).wrapping_sub(w_r_rem[i]);
-                curr_black[i] = curr_black[i].wrapping_add(b_r_add[i]).wrapping_sub(b_r_rem[i]);
             }
         }
 
-        // 5. Subtract lost castling-right features (recomputed deterministically from UndoMove)
+        // 3. Subtract lost castling-right features (White perspective)
         let post_castle_rights = undo.prev_castle_rights
             & CASTLING_SPOILERS[undo.start_sq as usize]
             & CASTLING_SPOILERS[undo.end_sq as usize];
@@ -1214,27 +1349,105 @@ impl ChessBoard {
 
         if raw_lost != 0 {
             let mirror_w = ((w_king_sq & 7) >= 4) as u8;
-            let mirror_b = (((b_king_sq ^ 56) & 7) >= 4) as u8;
+            let diff = ((raw_lost ^ (raw_lost >> 1)) & 0b0101) * mirror_w;
+            let mut w_lost = raw_lost ^ (diff | (diff << 1));
 
-            let swap_kq = |rights: u8, mirror: u8| -> u8 {
-                let diff = ((rights ^ (rights >> 1)) & 0b0101) * mirror;
-                rights ^ (diff | (diff << 1))
-            };
-
-            let mut w_lost = swap_kq(raw_lost, mirror_w);
             while w_lost != 0 {
                 let row = &weights[CASTLING_BASE + (w_lost.trailing_zeros() as usize)];
-                for i in 0..256 {
+                for i in 0..HIDDEN_SIZE {
                     curr_white[i] = curr_white[i].wrapping_sub(row[i]);
                 }
                 w_lost &= w_lost - 1;
             }
+        }
+    }
 
+    /// Incrementally advances ONLY the Black perspective accumulator from `step` to `step + 1`.
+    pub fn apply_black_incremental_delta(
+        &self,
+        accumulators: &mut AccumulatorHistory,
+        step: usize,
+        undo: UndoMove,
+    ) {
+        let move_piece = undo.moved_piece;
+        let move_type = undo.move_type();
+        let captured_piece = undo.captured_piece();
+        let moving_side = piece_player(move_piece) & 1;
+
+        let b_king_sq = if move_piece == BoardPiece::BKING {
+            undo.end_sq
+        } else {
+            self.pieces[11].trailing_zeros() as u8
+        };
+
+        let added_piece = match move_type {
+            MoveFlag::PROMOTIONQUEEN  => [BoardPiece::WQUEEN,  BoardPiece::BQUEEN][moving_side],
+            MoveFlag::PROMOTIONROOK   => [BoardPiece::WROOK,   BoardPiece::BROOK][moving_side],
+            MoveFlag::PROMOTIONBISHOP => [BoardPiece::WBISHOP, BoardPiece::BBISHOP][moving_side],
+            MoveFlag::PROMOTIONKNIGHT => [BoardPiece::WKNIGHT, BoardPiece::BKNIGHT][moving_side],
+            _ => move_piece,
+        };
+
+        let (left, right) = accumulators.moves.split_at_mut(step + 1);
+        let prev_black = &left[step].black;
+        let curr_black = &mut right[0].black;
+        let weights = &self.nnue_network.l1_weights;
+
+        // 1. Fused Copy + Moving Piece + Capture Delta
+        if move_piece == BoardPiece::BKING {
+            curr_black.copy_from_slice(prev_black);
+        } else {
+            let b_rem = &weights[get_feature_index(b_king_sq, move_piece, undo.start_sq, true)];
+            let b_add = &weights[get_feature_index(b_king_sq, added_piece, undo.end_sq, true)];
+
+            if captured_piece != BoardPiece::NONE {
+                let b_cap = &weights[get_feature_index(b_king_sq, captured_piece, undo.capture_sq, true)];
+                for i in 0..HIDDEN_SIZE {
+                    curr_black[i] = prev_black[i]
+                        .wrapping_add(b_add[i])
+                        .wrapping_sub(b_rem[i])
+                        .wrapping_sub(b_cap[i]);
+                }
+            } else {
+                for i in 0..HIDDEN_SIZE {
+                    curr_black[i] = prev_black[i].wrapping_add(b_add[i]).wrapping_sub(b_rem[i]);
+                }
+            }
+        }
+
+        // 2. Castling Rook Delta
+        if move_type == MoveFlag::KINGSIDECASTLE || move_type == MoveFlag::QUEENSIDECASTLE {
+            let (rook_piece, rook_from, rook_to) = match (moving_side, move_type) {
+                (0, MoveFlag::KINGSIDECASTLE)  => (BoardPiece::WROOK, undo.start_sq + 3, undo.start_sq + 1),
+                (0, MoveFlag::QUEENSIDECASTLE) => (BoardPiece::WROOK, undo.start_sq - 4, undo.start_sq - 1),
+                (1, MoveFlag::KINGSIDECASTLE)  => (BoardPiece::BROOK, undo.start_sq + 3, undo.start_sq + 1),
+                (1, MoveFlag::QUEENSIDECASTLE) => (BoardPiece::BROOK, undo.start_sq - 4, undo.start_sq - 1),
+                _ => unreachable!(),
+            };
+
+            let b_r_rem = &weights[get_feature_index(b_king_sq, rook_piece, rook_from, true)];
+            let b_r_add = &weights[get_feature_index(b_king_sq, rook_piece, rook_to, true)];
+
+            for i in 0..HIDDEN_SIZE {
+                curr_black[i] = curr_black[i].wrapping_add(b_r_add[i]).wrapping_sub(b_r_rem[i]);
+            }
+        }
+
+        // 3. Subtract lost castling-right features (Black perspective)
+        let post_castle_rights = undo.prev_castle_rights
+            & CASTLING_SPOILERS[undo.start_sq as usize]
+            & CASTLING_SPOILERS[undo.end_sq as usize];
+        let raw_lost = (undo.prev_castle_rights & !post_castle_rights) & 0x0F;
+
+        if raw_lost != 0 {
+            let mirror_b = (((b_king_sq ^ 56) & 7) >= 4) as u8;
             let b_base_lost = ((raw_lost >> 2) | (raw_lost << 2)) & 0x0F;
-            let mut b_lost = swap_kq(b_base_lost, mirror_b);
+            let diff = ((b_base_lost ^ (b_base_lost >> 1)) & 0b0101) * mirror_b;
+            let mut b_lost = b_base_lost ^ (diff | (diff << 1));
+
             while b_lost != 0 {
                 let row = &weights[CASTLING_BASE + (b_lost.trailing_zeros() as usize)];
-                for i in 0..256 {
+                for i in 0..HIDDEN_SIZE {
                     curr_black[i] = curr_black[i].wrapping_sub(row[i]);
                 }
                 b_lost &= b_lost - 1;
@@ -1323,8 +1536,7 @@ impl ChessBoard {
 
         // Bishops: White (1), Black (7) | Rooks: White (3), Black (9)
         (bishop_attack_paths(target_sq, occupied) & (self.pieces[1] | self.pieces[7] | queens))
-
-            | (rook_attack_paths(target_sq, occupied) & (self.pieces[3] | self.pieces[9] | queens))
+        | (rook_attack_paths(target_sq, occupied) & (self.pieces[3] | self.pieces[9] | queens))
     }
 
     /// Stockfish-style threshold SEE for pure captures and en passant moves.

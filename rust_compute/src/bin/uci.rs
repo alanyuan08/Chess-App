@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 use std::thread;
-use rust_compute::chess_game::{ChessGame, init_attack_tables};
+use rust_compute::chess_game::{ChessGame};
 
 const STARTPOS_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
@@ -143,8 +143,6 @@ fn handle_position(game: &ChessGame, args: &[&str]) -> bool {
 }
 
 fn main() {
-    init_attack_tables();
-
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 

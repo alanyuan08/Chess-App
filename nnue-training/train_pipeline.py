@@ -26,6 +26,16 @@ SCALE_MAX = 1.0                # Bounded Clipped ReLU limit
 BATCH_SIZE = 8192
 TOTAL_EPOCHS = 30  
 
+HIDDEN_SIZE = 1024
+NUM_BUCKETS = 8
+EVAL_SCALE = 360.0
+
+# Quantization scales:
+# - QA = 127.0: accumulator values clamp cleanly to [0, 127] (so SCReLU 127^2 = 16,129 fits in i16)
+# - QB = 64.0:  output bucket weights quantize cleanly to i8 [-128, 127]
+QA = 127.0
+QB = 64.0
+
 # Mixed Data Sets
 CLEAN_DATASET_DIR = "./balanced_shards" 
 BIN_SAVE_PATH = "nnue_weights.bin"
@@ -133,9 +143,19 @@ class SmoothPositionDecayCallback(keras.callbacks.Callback):
             )
 
 class StockfishNNUE(Model):
-    def __init__(self, input_features, scale_max=1.0, alpha_leak=0.01, **kwargs):
+    def __init__(
+        self,
+        input_features,
+        hidden_size=1024,
+        num_buckets=8,
+        scale_max=1.0,
+        alpha_leak=0.01,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self.input_features = input_features
+        self.hidden_size = hidden_size
+        self.num_buckets = num_buckets
         self.scale_max = scale_max
         self.alpha_leak = float(alpha_leak)
         self.max_active_features = MAX_ACTIVE_FEATURES
@@ -146,12 +166,13 @@ class StockfishNNUE(Model):
             self.alpha_leak, trainable=False, dtype="float32", name="alpha_leak_var"
         )
 
-        # --- Architecture Layer Instantiations ---
-        nnue_accumulator_init = keras.initializers.RandomNormal(mean=0.0, stddev=0.05, seed=42)
+        # --- 1. Accumulator Embedding Layer (1024 neurons per perspective) ---
+        # Scale init std by 1/sqrt(32) (~0.025) so summing ~32 active features stays near unit variance
+        nnue_accumulator_init = keras.initializers.RandomNormal(mean=0.0, stddev=0.025, seed=42)
 
         self.embedding_layer = layers.Embedding(
             input_dim=self.input_features + 1,
-            output_dim=256,
+            output_dim=self.hidden_size,
             mask_zero=True,
             embeddings_initializer=nnue_accumulator_init,
             name="accumulator_layer",
@@ -159,25 +180,23 @@ class StockfishNNUE(Model):
 
         self.concat = layers.Concatenate(name="perspective_multiplex")
 
-        hidden_init = keras.initializers.HeNormal(seed=42)
-        self.dense2 = layers.Dense(
-            32, activation=None, use_bias=True, kernel_initializer=hidden_init, name="hidden_layer_2"
-        )
-        self.dense3 = layers.Dense(
-            32, activation=None, use_bias=True, kernel_initializer=hidden_init, name="hidden_layer_3"
-        )
-        self.chess_eval = layers.Dense(
-            1, activation=None, use_bias=True, kernel_initializer=hidden_init, name="chess_eval"
+        # --- 2. 8 Output Weight Heads (selected by piece-count bucket 0..7) ---
+        # Input width = 2048 (1024 active + 1024 passive), output = 8 bucket scores
+        output_init = keras.initializers.HeNormal(seed=42)
+        self.output_buckets = layers.Dense(
+            self.num_buckets,
+            activation=None,
+            use_bias=True,
+            kernel_initializer=output_init,
+            name="output_buckets",
         )
 
     def get_config(self):
-        """
-        Enables Keras to cleanly serialize and recreate this exact model configuration
-        during ModelCheckpoint saving and loading operations.
-        """
         config = super().get_config()
         config.update({
             "input_features": self.input_features,
+            "hidden_size": self.hidden_size,
+            "num_buckets": self.num_buckets,
             "scale_max": self.scale_max,
             "alpha_leak": float(keras.ops.convert_to_numpy(self.alpha_leak_var)),
         })
@@ -189,12 +208,28 @@ class StockfishNNUE(Model):
         self.alpha_leak_var.assign(self.alpha_leak)
 
     def safe_leaky_clipped_relu(self, x):
-        # When alpha_leak_var == 0.0, this reduces identically to hard clamp(x, 0.0, scale_max)
+        # When alpha_leak_var == 0.0, reduces identically to hard clamp(x, 0.0, scale_max)
         alpha = self.alpha_leak_var
         floor_handled = keras.ops.maximum(x, 0.0) + alpha * keras.ops.minimum(x, 0.0)
         capped = keras.ops.minimum(floor_handled, self.scale_max)
         overshoot = keras.ops.maximum(floor_handled - self.scale_max, 0.0)
         return capped + (alpha * overshoot)
+
+    def compute_output_bucket(self, active_input, inputs):
+        """
+        Resolves the output bucket (0..7) from piece count.
+        Uses `inputs["output_bucket"]` if provided by your data loader, otherwise
+        derives it directly from active feature count (assuming 1 feature per piece + castling).
+        """
+        if "output_bucket" in inputs:
+            bucket = keras.ops.cast(inputs["output_bucket"], "int32")
+            return keras.ops.clip(bucket, 0, self.num_buckets - 1)
+
+        # Fallback: approximate piece count from non-zero active features (minus ~1-4 castling tokens)
+        # Standard Stockfish 8-bucket formula: (piece_count - 2) // 4
+        non_zero_count = keras.ops.sum(keras.ops.cast(active_input != 0, "int32"), axis=-1)
+        approx_pieces = keras.ops.clip(non_zero_count, 2, 32)
+        return (approx_pieces - 2) // 4
 
     def call(self, inputs):
         active_input = inputs["active_features"]
@@ -204,26 +239,21 @@ class StockfishNNUE(Model):
         a_mask = keras.ops.expand_dims(keras.ops.cast(active_input != 0, "float32"), -1)
         p_mask = keras.ops.expand_dims(keras.ops.cast(passive_input != 0, "float32"), -1)
 
-        # Look up embeddings and zero out padded entries before summing
-        a_embed = self.embedding_layer(active_input) * a_mask
-        p_embed = self.embedding_layer(passive_input) * p_mask
+        # Sum active features into 1024-wide White/Black accumulators
+        a_acc_raw = keras.ops.sum(self.embedding_layer(active_input) * a_mask, axis=1)
+        p_acc_raw = keras.ops.sum(self.embedding_layer(passive_input) * p_mask, axis=1)
 
-        a_acc_raw = keras.ops.sum(a_embed, axis=1)
-        p_acc_raw = keras.ops.sum(p_embed, axis=1)
-
+        # Activate & concatenate into [batch, 2048]
         a_act = self.safe_leaky_clipped_relu(a_acc_raw)
         p_act = self.safe_leaky_clipped_relu(p_acc_raw)
-
         merged = self.concat([a_act, p_act])
 
-        x2_raw = self.dense2(merged)
-        x2_act = self.safe_leaky_clipped_relu(x2_raw)
+        # Compute all 8 bucket outputs [batch, 8] and select the active piece-count bucket
+        all_bucket_evals = self.output_buckets(merged)
+        bucket_idx = self.compute_output_bucket(active_input, inputs)
+        bucket_mask = keras.ops.one_hot(bucket_idx, num_classes=self.num_buckets, dtype="float32")
 
-        x3_raw = self.dense3(x2_act)
-        x3_act = self.safe_leaky_clipped_relu(x3_raw)
-
-        raw_eval = self.chess_eval(x3_act)
-
+        raw_eval = keras.ops.sum(all_bucket_evals * bucket_mask, axis=-1, keepdims=True)
         return raw_eval * 360.0
 
     def train_step(self, data):
@@ -391,53 +421,65 @@ class NewbobLearningRateScheduler(keras.callbacks.Callback):
                     )
 
 # --- Export NNUE Weights for Rust ---
-def export_dense_nnue_for_rust(model, file_path="model.nnue"):
+def export_dense_nnue_v2_for_rust(model, file_path="nnue_weights_v2.bin", use_screlu=False):
+    """
+    Serializes the `(22532 -> 1024) x 2 -> 1 x 8` StockfishNNUE Keras model into
+    the exact binary byte layout expected by Rust `NnueNetwork::load_from_file`:
+      1. l1_weights:     [22532, 1024] i16
+      2. output_weights: [8, 2048]     i8
+      3. output_biases:  [8]           i32
+    """
     with open(file_path, "wb") as f:
-        print("--- Commencing Weight Quantization & Serialization for Rust ---")
-        
-        # 1. Accumulator Layer (22532 -> 256) | Scale: 128 (1.0 == 127)
-        # Input: Binary (0/1) | Weights: i16 | Bias/Output Accumulator: i32
+        print("--- Commencing NNUE v2 Weight Quantization & Serialization for Rust ---")
+
+        # 1. Accumulator Layer: [22532, 1024] -> i16
+        # Slice [1 : INPUT_FEATURES + 1] skips padding index 0
         acc_layer = model.get_layer("accumulator_layer")
         embedding_weights = acc_layer.get_weights()[0]
 
-        # Accumulator Weights (Updated dimension bound for 16-bucket layout)
-        w1_real = embedding_weights[1:INPUT_FEATURES + 1, :]
-        w1_quant = np.ascontiguousarray(np.round(w1_real * 128.0)).astype(np.int16)
+        w1_real = embedding_weights[1 : INPUT_FEATURES + 1, :]
+        assert w1_real.shape == (INPUT_FEATURES, HIDDEN_SIZE), f"Unexpected L1 shape: {w1_real.shape}"
 
+        w1_quant = np.ascontiguousarray(np.clip(np.round(w1_real * QA), -32768, 32767)).astype(np.int16)
         f.write(w1_quant.tobytes())
-        print(f"-> Accumulator Layer serialized. Shape: {w1_real.shape} (Weights: i16 / Bias: NONE)")
+        print(f"-> Accumulator Layer serialized. Shape: {w1_quant.shape} | dtype: i16 | bytes: {w1_quant.nbytes}")
 
-        # 2. Hidden Layer 2 (256*2 -> 32) | Input: 128, Weight: 64 -> Product: 8192
-        # Rust shifts >> 6 (÷ 64) -> Output scale: 128 (1.0 == 127)
-        layer2 = model.get_layer("hidden_layer_2") 
-        w2, b2 = layer2.get_weights()
-        w2_quant = np.ascontiguousarray(np.clip(np.round(w2.T * 64.0), -128, 127).astype(np.int8))
-        b2_quant = np.round(b2 * 8192.0).astype(np.int32) 
-        f.write(w2_quant.tobytes())
-        f.write(b2_quant.tobytes())
-        print(f"-> Hidden Layer 2 serialized. Shape: {w2.shape} (Weights: i8 / Bias: i32) [Rust -> Shift >> 7]")
+        # 2. Output Bucket Layer: Keras Dense(8) has kernel [2048, 8] and bias [8]
+        # Transpose kernel to [8, 2048] so each bucket row is contiguous in Rust memory!
+        out_layer = model.get_layer("output_buckets")
+        w_out, b_out = out_layer.get_weights()
+        assert w_out.shape == (HIDDEN_SIZE * 2, NUM_BUCKETS), f"Unexpected output weight shape: {w_out.shape}"
+        assert b_out.shape == (NUM_BUCKETS,), f"Unexpected output bias shape: {b_out.shape}"
 
-        # 3. Hidden Layer 3 (32 -> 32) | Input: 128, Weight: 64 -> Product: 8192
-        # Rust shifts >> 6 (÷ 64) -> Output scale: 128 (1.0 == 127)
-        layer3 = model.get_layer("hidden_layer_3")
-        w3, b3 = layer3.get_weights()
-        w3_quant = np.ascontiguousarray(np.clip(np.round(w3.T * 64.0), -128, 127).astype(np.int8))
-        b3_quant = np.round(b3 * 8192.0).astype(np.int32)
-        f.write(w3_quant.tobytes())
-        f.write(b3_quant.tobytes())
-        print(f"-> Hidden Layer 3 serialized. Shape: {w3.shape} (Weights: i8 / Bias: i32) [Rust -> Shift >> 5]")
+        # Fold `EVAL_SCALE` (360.0) and right-shift compensation (`1024` for `>> 10`) into the
+        # quantized weights & biases so Rust only needs a single `(sum >> 10) as i16`!
+        #
+        # Math check:
+        #   In Keras:   eval_cp = (dot(act, w_out) + b_out) * 360.0
+        #   In Rust:    act_q = round(act * act_scale), where act_scale = QA (CReLU) or QA^2 (SCReLU)
+        #               w_q   = round(w_out * weight_scale)
+        #               b_q   = round(b_out * act_scale * weight_scale)
+        #               eval_cp = (dot(act_q, w_q) + b_q) >> 10
+        #   Therefore:  (act_scale * weight_scale) / 1024.0 == 360.0
+        act_scale = (QA * QA) if use_screlu else QA
+        weight_scale = (EVAL_SCALE * 1024.0) / act_scale
 
-        # 4. Output Layer (32 -> 1) | Input: 128, Weight: 64 -> Product: 8192
-        # Rust shifts >> 13 (÷ 8192) -> Final scale: 1.0 * 360
-        output_layer = model.get_layer("chess_eval")
-        w4, b4 = output_layer.get_weights()
-        w4_quant = np.ascontiguousarray(np.clip(np.round(w4.T * 64.0), -128, 127).astype(np.int8))
-        b4_quant = np.round(b4 * 8192.0).astype(np.int32)
-        f.write(w4_quant.tobytes())
-        f.write(b4_quant.tobytes())
-        print(f"-> Output Layer serialized. Shape: {w4.shape} (Weights: i8 / Bias: i32) [Rust -> Shift >> 10]")
+        # Warn if any output weight saturates i8 [-128, 127]
+        max_scaled_w = np.max(np.abs(w_out * weight_scale))
+        if max_scaled_w > 127.0:
+            print(f"[WARNING] Max scaled output weight is {max_scaled_w:.2f} (> 127.0); consider increasing right-shift!")
 
-    print(f"\n[SUCCESS] Safe NNUE file successfully compiled and written to: {file_path}")
+        w_out_quant = np.ascontiguousarray(np.clip(np.round(w_out.T * weight_scale), -128, 127)).astype(np.int8)
+        b_out_quant = np.ascontiguousarray(np.round(b_out * act_scale * weight_scale)).astype(np.int32)
+
+        f.write(w_out_quant.tobytes())
+        f.write(b_out_quant.tobytes())
+
+        print(f"-> Output Weights serialized.    Shape: {w_out_quant.shape} | dtype: i8  | bytes: {w_out_quant.nbytes}")
+        print(f"-> Output Biases serialized.     Shape: {b_out_quant.shape} | dtype: i32 | bytes: {b_out_quant.nbytes}")
+
+    total_bytes = w1_quant.nbytes + w_out_quant.nbytes + b_out_quant.nbytes
+    print(f"\n[SUCCESS] NNUE v2 binary written to '{file_path}' ({total_bytes:,} bytes total)")
 
 def centipawn_probability_mse_loss(y_true, y_pred):
     """

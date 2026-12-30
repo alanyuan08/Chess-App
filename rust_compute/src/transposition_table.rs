@@ -240,7 +240,13 @@ impl TranspositionTable {
     // The 1/4 of the buckets is depth-preferred - 3/4 is always-replace 
     pub fn probe(&self, key: u64, ply: i16) -> TTResult {
         let bucket_idx = (key as usize) & self.mask;
-        let bucket = &self.buckets[bucket_idx];
+        debug_assert!(
+            bucket_idx < self.buckets.len(),
+            "TT bucket index {} out of bounds (len={})",
+            bucket_idx,
+            self.buckets.len()
+        );
+        let bucket = unsafe { self.buckets.get_unchecked(bucket_idx) };
         let target_key16 = (key >> 48) as u16;
 
         for atomic_slot in &bucket.slots {
@@ -307,7 +313,14 @@ impl TranspositionTable {
         flag: HashFlag,
     ) {
         let bucket_idx = (hash as usize) & self.mask;
-        let bucket = &self.buckets[bucket_idx];
+        debug_assert!(
+            bucket_idx < self.buckets.len(),
+            "TT bucket index {} out of bounds (len={})",
+            bucket_idx,
+            self.buckets.len()
+        );
+
+        let bucket = unsafe { self.buckets.get_unchecked(bucket_idx) };
         let target_key16 = (hash >> 48) as u16;
         let current_age = (age as u8) & 0x3F; // 6-bit age (0..63)
 

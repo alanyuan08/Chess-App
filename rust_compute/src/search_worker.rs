@@ -1,7 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::transposition_table::*;
 use crate::board_accumlator::*;
-use arrayvec::ArrayVec;
 use std::sync::Arc;
 use std::cmp;
 
@@ -13,6 +12,7 @@ use crate::parser::*;
 use crate::chess_board::*;
 use crate::nnue_network::*;
 use crate::search_command::*;
+use crate::move_picker::*;
 
 pub type PieceToHistory = [[[[i16; 64]; 13]; 64]; 13];
 pub static EMPTY_CONT_HISTORY: [[i16; 64]; 13] = [[0; 64]; 13];
@@ -466,25 +466,42 @@ impl SearchWorker {
             self.chess_board.mailbox[forward_move.start_sq as usize]
         };
 
-        // 2. Check king bucket crossing BEFORE execute_move (or adjust if your helper expects post-move state)
-        let parent_needs_refresh = parent_ply > 0 && self.history[parent_ply - 1].needs_acc_refresh();
-        let child_needs_refresh = if move_type == MoveFlag::NULL {
+        // 2. Execute the move on the board
+        let captured_piece = self.chess_board.execute_move(forward_move);
+        self.transposition_table.prefetch(self.chess_board.zobrist_hash());
+
+        // 3. Check king bucket crossing per side BEFORE execute_move runs
+        let parent_acc = if parent_ply > 0 {
+            self.history[parent_ply - 1].acc_state()
+        } else {
+            DualAccState::new(AccState::Clean, AccState::Clean)
+        };
+
+        let mut white_state = match parent_acc.white() {
+            AccState::Clean if move_type != MoveFlag::NULL => AccState::Dirty,
+            other => other,
+        };
+
+        let mut black_state = match parent_acc.black() {
+            AccState::Clean if move_type != MoveFlag::NULL => AccState::Dirty,
+            other => other,
+        };
+
+        if move_type == MoveFlag::NULL {
             self.push_null_position();
-            parent_needs_refresh
         } else {
             self.push_position();
-            parent_needs_refresh || self.chess_board.does_move_cross_king_bucket(forward_move)
-        };
+            if ChessBoard::does_move_cross_king_bucket(moved_piece, forward_move) {
+                if moved_piece == BoardPiece::WKING {
+                    white_state = AccState::NeedsRefresh;
+                } else if moved_piece == BoardPiece::BKING {
+                    black_state = AccState::NeedsRefresh;
+                }
+            }
+        }
 
-        // 3. Execute the move on the board
-        let captured_piece = self.chess_board.execute_move(forward_move);
-
-        // 4. Construct the packed 16-byte UndoMove with AccState
-        let acc_state = if child_needs_refresh {
-            AccState::NeedsRefresh
-        } else {
-            AccState::Dirty
-        };
+        // 4. Construct the packed 16-byte UndoMove with DualAccState (1 byte total)
+        let acc_state = DualAccState::new(white_state, black_state);
 
         self.history[parent_ply] = UndoMove::new(
             prev_zobrist_hash,
@@ -574,24 +591,6 @@ impl SearchWorker {
         )
     }
 
-    // Lazy Pick - Avoids expensive loops
-    fn pick_next_move(moves: &mut ArrayVec<ForwardMove, 128>, current_idx: usize) {
-        let slice = moves.as_mut_slice();
-        let mut best_idx = current_idx;
-        let mut best_score = slice[current_idx].pv_score;
-
-        for (offset, m) in slice[current_idx + 1..].iter().enumerate() {
-            if m.pv_score > best_score {
-                best_score = m.pv_score;
-                best_idx = current_idx + 1 + offset;
-            }
-        }
-
-        if best_idx != current_idx {
-            slice.swap(current_idx, best_idx);
-        }
-    }
-
     // Process Negamax
     // Transposition Table Summary
     // Exact -> Preivous Function call found a value between Alpha and Beta
@@ -631,7 +630,7 @@ impl SearchWorker {
         self.nodes_processed += 1;
         
         // 2. Three Move Repetition Draw
-        if self.is_three_move_repetition(ply) {
+        if ply > 0 && self.is_three_move_repetition(ply) {
             return SearchResult {
                 score: 0,
                 best_move: ForwardMove::NULL_MOVE,
@@ -832,31 +831,11 @@ impl SearchWorker {
         let mut best_move = ForwardMove::NULL_MOVE;
         let mut best_score = -MATE_VALUE;
 
-        let cont_1ply = if ply_idx >= 1 {
-            let (p1_mover, p1_to) = self.move_stack[ply_idx - 1];
-            &self.cont_history_1ply[p1_mover as usize][p1_to]
-        } else {
-            &EMPTY_CONT_HISTORY
-        };
-
-        let cont_2ply = if ply_idx >= 2 {
-            let (p2_mover, p2_to) = self.move_stack[ply_idx - 2];
-            &self.cont_history_2ply[p2_mover as usize][p2_to]
-        } else {
-            &EMPTY_CONT_HISTORY
-        };
-
-        let mut gen_moves = ArrayVec::<ForwardMove, 128>::new();
-        self.chess_board.generate_moves(
-            &mut gen_moves,
-            pv_move_hint,
+        let mut picker = MovePicker::new(
             tt_hint,
-            ply,
+            pv_move_hint,
+            ply_idx as i16,
             &self.killer_move_table,
-            &self.butterfly_history,
-            &self.capture_history,
-            cont_1ply,
-            cont_2ply,
             false,
         );
 
@@ -887,17 +866,16 @@ impl SearchWorker {
 
         let stm = self.chess_board.active_player() as usize;
 
-        // LMR Pruning
-        let p1_ctx = if ply_idx >= 1 && self.move_stack[ply_idx - 1].0 != BoardPiece::NONE {
-            let (p1_mover, p1_to) = self.move_stack[ply_idx - 1];
-            Some((p1_mover as usize, p1_to))
+        // LMR Pruning & Continuation History Context (Copy indices—zero borrow of `self`)
+        let p1_ctx = if ply >= 1 {
+            let (m, to) = self.move_stack[(ply - 1) as usize];
+            Some((m as usize, to))
         } else {
             None
         };
-
-        let p2_ctx = if ply_idx >= 2 && self.move_stack[ply_idx - 2].0 != BoardPiece::NONE {
-            let (p2_mover, p2_to) = self.move_stack[ply_idx - 2];
-            Some((p2_mover as usize, p2_to))
+        let p2_ctx = if ply >= 2 {
+            let (m, to) = self.move_stack[(ply - 2) as usize];
+            Some((m as usize, to))
         } else {
             None
         };
@@ -908,10 +886,15 @@ impl SearchWorker {
         let mut failed_captures = [(0usize, 0usize, 0usize); 32];
         let mut failed_capture_count = 0;
 
-        for i in 0..gen_moves.len() {
-            Self::pick_next_move(&mut gen_moves, i);
-            let forward_move = gen_moves[i];
+        static ZERO_CONT_TABLE: [[i16; 64]; 13] = [[0; 64]; 13];
 
+        while let Some(forward_move) = picker.next(
+            &self.chess_board,
+            &self.butterfly_history,
+            &self.capture_history,
+            p1_ctx.map_or(&ZERO_CONT_TABLE, |(m, to)| &self.cont_history_1ply[m][to]),
+            p2_ctx.map_or(&ZERO_CONT_TABLE, |(m, to)| &self.cont_history_2ply[m][to]),
+        ) {
             let is_capture = matches!(forward_move.move_type, MoveFlag::CAPTURE | MoveFlag::ENPASSANT);
             let is_promotion = matches!(
                 forward_move.move_type,
@@ -991,9 +974,7 @@ impl SearchWorker {
 
             // Record move at current ply BEFORE recursing so child plies can index Continuation History
             self.move_stack[ply_idx] = (mover, forward_move.end_sq as usize);
-
             self.process_forward_move(forward_move);
-            self.transposition_table.prefetch(self.chess_board.zobrist_hash());
 
             // Pseudo-legal move exposes own king to check: undo and skip
             if self.chess_board.is_previous_player_king_in_check() {
@@ -1001,9 +982,8 @@ impl SearchWorker {
                 continue;
             }
 
-            let move_gives_check = self.chess_board.is_in_check();
-
             // Apply Futility / Late Move Pruning if the quiet move did not give check
+            let move_gives_check = self.chess_board.is_in_check();
             if will_pre_prune && !move_gives_check {
                 self.process_backward_move();
                 continue;
@@ -1369,30 +1349,16 @@ impl SearchWorker {
         }
 
         // 6. Generate tactical moves (or all evasions if in check) onto the stack
-        let mut gen_moves = ArrayVec::<ForwardMove, 128>::new();
         let mut legal_moves_played = 0;
 
         let only_tactical = !king_in_check && !search_quiet_checks;
-        self.chess_board.generate_moves(
-            &mut gen_moves,
-            ForwardMove::NULL_MOVE,
-            tt_hint,
-            ply,
-            &self.killer_move_table,
-            &self.butterfly_history,
-            &self.capture_history,
-            &EMPTY_CONT_HISTORY,
-            &EMPTY_CONT_HISTORY,
-            only_tactical,
-        );
+        let mut picker = MovePicker::new_qsearch(tt_hint, only_tactical);
 
         // 7. Quiescence Search Loop (Delta Pruning + SEE Placeholder)
         const DELTA_MARGIN: i16 = 300;
         let has_non_pawn = self.chess_board.has_non_pawn_material_for_active_side();
 
-        for i in 0..gen_moves.len() {
-            Self::pick_next_move(&mut gen_moves, i);
-            let forward_move = gen_moves[i];
+        while let Some(forward_move) = picker.next_qsearch(&self.chess_board, &self.capture_history) {
 
             let is_quiet = forward_move.is_quiet();
             if !king_in_check && forward_move.is_capture() {
@@ -1410,8 +1376,6 @@ impl SearchWorker {
                 
             // --- STATE COMMITMENT & LEGALITY FILTER ---
             self.process_forward_move(forward_move);
-            self.transposition_table.prefetch(self.chess_board.zobrist_hash());
-
             if self.chess_board.is_previous_player_king_in_check() {
                 self.process_backward_move();
                 continue;
@@ -1422,7 +1386,7 @@ impl SearchWorker {
                 self.process_backward_move();
                 continue;
             }
-
+            
             legal_moves_played += 1;
 
             // --- RECURSIVE SEARCH CASCADE ---

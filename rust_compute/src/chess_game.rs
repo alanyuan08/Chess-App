@@ -5,8 +5,6 @@ use pyo3::types::PyString;
 use std::sync::Arc;
 use std::thread;
 
-use crate::bishop_mask::*;
-use crate::rook_mask::*;
 use crate::transposition_table::*;
 use crate::search_worker::*;
 use crate::parser::*;
@@ -87,9 +85,7 @@ pub struct ChessGame {
 impl ChessGame {
     #[new]
     #[pyo3(signature = (thread_count = 8, search_time_limit = 10, hash_mb = None))]
-    fn new(thread_count: usize, search_time_limit: u64, hash_mb: Option<usize>) -> Self {
-        init_attack_tables();
-        
+    fn new(thread_count: usize, search_time_limit: u64, hash_mb: Option<usize>) -> Self {        
         match hash_mb {
             Some(mb) => Self::init_with_hash(thread_count, mb, search_time_limit),
             None => Self::init(thread_count, search_time_limit),
@@ -293,7 +289,3 @@ impl ChessGame {
     }
 }
 
-pub fn init_attack_tables() {
-    init_bishop_attacks();
-    init_rook_attacks();
-}
