@@ -1,0 +1,341 @@
+{
+"dhatFileVersion": 2,
+"mode": "rust-heap",
+"verb": "Allocated",
+"bklt": true,
+"bkacc": false,
+"tu": "µs",
+"Mtu": "s",
+"tuth": 10,
+"cmd": "/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python chessApp.py black",
+"pid": 17442,
+"tg": 9353656,
+"te": 9353782,
+"pps": [
+{
+"tb": 48,
+"tbk": 1,
+"tl": 726,
+"mb": 48,
+"mbk": 1,
+"gb": 48,
+"gbk": 1,
+"eb": 48,
+"ebk": 1,
+"fs": [
+1,
+2
+]
+},
+{
+"tb": 128,
+"tbk": 1,
+"tl": 722,
+"mb": 128,
+"mbk": 1,
+"gb": 128,
+"gbk": 1,
+"eb": 128,
+"ebk": 1,
+"fs": [
+1,
+3
+]
+},
+{
+"tb": 11554176,
+"tbk": 1,
+"tl": 75948,
+"mb": 11554176,
+"mbk": 1,
+"gb": 11554176,
+"gbk": 1,
+"eb": 11554176,
+"ebk": 1,
+"fs": [
+4,
+5,
+6,
+7
+]
+},
+{
+"tb": 384,
+"tbk": 8,
+"tl": 1741,
+"mb": 384,
+"mbk": 8,
+"gb": 384,
+"gbk": 8,
+"eb": 384,
+"ebk": 8,
+"fs": [
+8,
+9,
+10,
+11,
+12,
+13
+]
+},
+{
+"tb": 24,
+"tbk": 1,
+"tl": 717,
+"mb": 24,
+"mbk": 1,
+"gb": 24,
+"gbk": 1,
+"eb": 24,
+"ebk": 1,
+"fs": [
+1,
+14
+]
+},
+{
+"tb": 819200,
+"tbk": 64,
+"tl": 45,
+"mb": 32768,
+"mbk": 1,
+"gb": 0,
+"gbk": 0,
+"eb": 0,
+"ebk": 0,
+"fs": [
+1,
+15,
+16,
+17
+]
+},
+{
+"tb": 4096,
+"tbk": 8,
+"tl": 2152,
+"mb": 4096,
+"mbk": 8,
+"gb": 4096,
+"gbk": 8,
+"eb": 4096,
+"ebk": 8,
+"fs": [
+1,
+18
+]
+},
+{
+"tb": 832,
+"tbk": 8,
+"tl": 1708,
+"mb": 832,
+"mbk": 8,
+"gb": 832,
+"gbk": 8,
+"eb": 832,
+"ebk": 8,
+"fs": [
+19,
+20,
+21,
+22,
+13
+]
+},
+{
+"tb": 1073741824,
+"tbk": 1,
+"tl": 74667,
+"mb": 1073741824,
+"mbk": 1,
+"gb": 1073741824,
+"gbk": 1,
+"eb": 1073741824,
+"ebk": 1,
+"fs": [
+1,
+23,
+24,
+25,
+26,
+27,
+28,
+29
+]
+},
+{
+"tb": 23702536192,
+"tbk": 1980074,
+"tl": 635711,
+"mb": 32768,
+"mbk": 1,
+"gb": 0,
+"gbk": 0,
+"eb": 0,
+"ebk": 0,
+"fs": [
+1,
+30,
+16,
+17
+]
+},
+{
+"tb": 41984,
+"tbk": 64,
+"tl": 19,
+"mb": 4096,
+"mbk": 1,
+"gb": 0,
+"gbk": 0,
+"eb": 0,
+"ebk": 0,
+"fs": [
+1,
+31,
+16,
+32
+]
+},
+{
+"tb": 24,
+"tbk": 1,
+"tl": 714,
+"mb": 24,
+"mbk": 1,
+"gb": 24,
+"gbk": 1,
+"eb": 24,
+"ebk": 1,
+"fs": [
+1,
+33
+]
+},
+{
+"tb": 445471488,
+"tbk": 166506,
+"tl": 17902,
+"mb": 4096,
+"mbk": 1,
+"gb": 0,
+"gbk": 0,
+"eb": 0,
+"ebk": 0,
+"fs": [
+1,
+34,
+16,
+32
+]
+},
+{
+"tb": 8192,
+"tbk": 1,
+"tl": 1271,
+"mb": 8192,
+"mbk": 1,
+"gb": 0,
+"gbk": 0,
+"eb": 0,
+"ebk": 0,
+"fs": [
+1,
+35,
+36,
+37,
+38,
+39,
+40,
+41,
+42,
+6,
+7
+]
+},
+{
+"tb": 192,
+"tbk": 8,
+"tl": 235,
+"mb": 48,
+"mbk": 2,
+"gb": 48,
+"gbk": 2,
+"eb": 0,
+"ebk": 0,
+"fs": [
+43,
+44,
+45,
+46,
+13
+]
+},
+{
+"tb": 512,
+"tbk": 1,
+"tl": 707,
+"mb": 512,
+"mbk": 1,
+"gb": 512,
+"gbk": 1,
+"eb": 512,
+"ebk": 1,
+"fs": [
+1,
+47
+]
+}
+],
+"ftbl": [
+"[root]",
+"0x1026bcfcc: <dhat::Alloc as core::alloc::global::GlobalAlloc>::alloc (dhat-0.3.3/src/lib.rs:1176:9)",
+"0x1026b6ce8: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)",
+"0x1026b6d3c: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)",
+"0x1026b90fc: alloc::alloc::alloc_zeroed (alloc/src/alloc.rs:198:9)",
+"0x1026b90fc: <rust_compute::nnue_network::NnueNetwork>::load_from_file (rust_compute/src/nnue_network.rs:35:23)",
+"0x1026b662c: rust_compute::chess_game::load_eval_nnue (rust_compute/src/chess_game.rs:68:23)",
+"0x1026b6c9c: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)",
+"0x1026b0738: <alloc::alloc::Global as core::alloc::Allocator>::allocate (alloc/src/alloc.rs:449:14)",
+"0x1026b0738: alloc::boxed::box_new_uninit (alloc/src/boxed.rs:248:18)",
+"0x1026b0738: <alloc::boxed::Box<alloc::sync::ArcInner<std::thread::lifecycle::Packet<()>>>>::new (alloc/src/boxed.rs:286:19)",
+"0x1026b0738: <alloc::sync::Arc<std::thread::lifecycle::Packet<()>>>::new (alloc/src/sync.rs:427:25)",
+"0x1026b0738: std::thread::lifecycle::spawn_unchecked::<<rust_compute::chess_game::ChessGame>::init_with_hash::{closure#0}, ()> (src/thread/lifecycle.rs:57:9)",
+"0x1026b6f80: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)",
+"0x1026b6d60: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)",
+"0x1026ab1b8: <std::sync::once::Once>::call_once::<rust_compute::rook_mask::init_rook_attacks::{closure#0}>::{closure#0} (???:0:0)",
+"0x1027428ec: <std::sys::sync::once::queue::Once>::call (???:0:0)",
+"0x1026b716c: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)",
+"0x1026b6ea0: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)",
+"0x1026b07cc: <alloc::alloc::Global as core::alloc::Allocator>::allocate (alloc/src/alloc.rs:449:14)",
+"0x1026b07cc: alloc::boxed::box_new_uninit (alloc/src/boxed.rs:248:18)",
+"0x1026b07cc: <alloc::boxed::Box<std::thread::lifecycle::spawn_unchecked<<rust_compute::chess_game::ChessGame>::init_with_hash::{closure#0}, ()>::{closure#1}>>::new (alloc/src/boxed.rs:286:19)",
+"0x1026b07cc: std::thread::lifecycle::spawn_unchecked::<<rust_compute::chess_game::ChessGame>::init_with_hash::{closure#0}, ()> (src/thread/lifecycle.rs:92:33)",
+"0x1026b2b64: <alloc::raw_vec::RawVecInner>::try_allocate_in (src/raw_vec/mod.rs:0:0)",
+"0x1026b2b64: <alloc::raw_vec::RawVecInner>::with_capacity_in (src/raw_vec/mod.rs:434:15)",
+"0x1026b2b64: <alloc::raw_vec::RawVec<rust_compute::transposition_table::TtBucket>>::with_capacity_in (src/raw_vec/mod.rs:177:20)",
+"0x1026b2b64: <alloc::vec::Vec<rust_compute::transposition_table::TtBucket>>::with_capacity_in (src/vec/mod.rs:977:20)",
+"0x1026b2b64: <alloc::vec::Vec<rust_compute::transposition_table::TtBucket>>::with_capacity (src/vec/mod.rs:524:9)",
+"0x1026b2b64: <rust_compute::transposition_table::TranspositionTable>::new (rust_compute/src/transposition_table.rs:176:27)",
+"0x1026b6cc0: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)",
+"0x1026ab860: <std::sync::once::Once>::call_once::<rust_compute::rook_mask::init_rook_attacks::{closure#0}>::{closure#0} (???:0:0)",
+"0x1026b77d0: <std::sync::once::Once>::call_once::<rust_compute::bishop_mask::init_bishop_attacks::{closure#0}>::{closure#0} (???:0:0)",
+"0x1026b7134: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)",
+"0x1026b6d90: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)",
+"0x1026b79e0: <std::sync::once::Once>::call_once::<rust_compute::bishop_mask::init_bishop_attacks::{closure#0}>::{closure#0} (???:0:0)",
+"0x1026b90c8: <alloc::raw_vec::RawVecInner>::try_allocate_in (src/raw_vec/mod.rs:0:0)",
+"0x1026b90c8: <alloc::raw_vec::RawVecInner>::with_capacity (src/raw_vec/mod.rs:146:15)",
+"0x1026b90c8: <alloc::raw_vec::RawVec<u8>>::with_capacity (src/raw_vec/mod.rs:126:23)",
+"0x1026b90c8: <alloc::boxed::Box<[u8]>>::new_uninit_slice (alloc/src/boxed.rs:917:18)",
+"0x1026b90c8: <std::io::buffered::bufreader::buffer::Buffer>::with_capacity (buffered/bufreader/buffer.rs:34:19)",
+"0x1026b90c8: <std::io::buffered::bufreader::BufReader<std::fs::File>>::with_capacity (io/buffered/bufreader.rs:104:33)",
+"0x1026b90c8: <std::io::buffered::bufreader::BufReader<std::fs::File>>::new (io/buffered/bufreader.rs:75:9)",
+"0x1026b90c8: <rust_compute::nnue_network::NnueNetwork>::load_from_file (rust_compute/src/nnue_network.rs:30:26)",
+"0x1026b0830: <alloc::alloc::Global as core::alloc::Allocator>::allocate (alloc/src/alloc.rs:449:14)",
+"0x1026b0830: alloc::boxed::box_new_uninit (alloc/src/boxed.rs:248:18)",
+"0x1026b0830: <alloc::boxed::Box<std::thread::lifecycle::ThreadInit>>::new (alloc/src/boxed.rs:286:19)",
+"0x1026b0830: std::thread::lifecycle::spawn_unchecked::<<rust_compute::chess_game::ChessGame>::init_with_hash::{closure#0}, ()> (src/thread/lifecycle.rs:100:16)",
+"0x1026b6e08: <pyo3::impl_::pyclass::PyClassImplCollector<rust_compute::chess_game::ChessGame> as pyo3::impl_::pyclass::PyMethods<rust_compute::chess_game::ChessGame>>::py_methods::ITEMS::trampoline (???:0:0)"
+]
+}

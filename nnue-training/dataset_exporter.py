@@ -428,14 +428,14 @@ def main(cut=False):
         sys.exit(1)
 
     print(f"Detected {len(raw_files)} raw shards ready for feature cleaning.")
-    print(f"Spawning {NUM_WORKERS} worker processes (cut={cut})")
+    print(f"Spawning {NUM_WORKERS} worker processes")
 
     total_global_processed = 0
 
     with ProcessPoolExecutor(max_workers=NUM_WORKERS) as executor:
         futures = {
             executor.submit(
-                run_parquet_cleaning_pass, file_path, BINARY_OUTPUT_DIR, DATA_SIZE, cut
+                run_parquet_cleaning_pass, file_path, BINARY_OUTPUT_DIR, DATA_SIZE
             ): file_path
             for file_path in raw_files
         }
